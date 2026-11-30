@@ -17,6 +17,12 @@ export interface AuthUser {
   assistant_id?: string | number | null;
   school_id?: string | number | null;
   school_name?: string | null;
+  internal_number?: string | null;
+  mecanografico?: string | null;
+  deactivation_requested?: boolean;
+  deactivation_requested_at?: string | null;
+  has_password?: boolean;
+  provider?: string | null;
 }
 
 export interface BackendLoginResponse {
@@ -85,7 +91,7 @@ export const authService = {
 
   async forgotPassword(email: string): Promise<{ message: string }> {
     const response = await apiClient.post<{ message: string }>(
-      "/forgot-password",
+      "/password/forgot",
       { email }
     );
     return response.data;
@@ -98,14 +104,14 @@ export const authService = {
     password_confirmation: string;
   }): Promise<{ message: string }> {
     const response = await apiClient.post<{ message: string }>(
-      "/reset-password",
+      "/password/reset",
       data
     );
     return response.data;
   },
 
   async changePassword(data: {
-    current_password: string;
+    current_password?: string;
     new_password: string;
     new_password_confirmation: string;
   }): Promise<{ message: string }> {
@@ -166,6 +172,18 @@ export const authService = {
    */
   async exportPersonalData(): Promise<any> {
     const response = await apiClient.get<any>("/me/export");
+    return response.data;
+  },
+
+  /**
+   * Export own personal data as PDF (RGPD access & portability report)
+   * GET /api/me/export?format=pdf
+   */
+  async exportPersonalDataPdf(): Promise<Blob> {
+    const response = await apiClient.get<Blob>("/me/export", {
+      params: { format: "pdf" },
+      responseType: "blob",
+    });
     return response.data;
   },
 

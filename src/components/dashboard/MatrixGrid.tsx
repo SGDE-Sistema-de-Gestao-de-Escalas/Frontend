@@ -2,6 +2,7 @@ import { useState, useEffect, useMemo, useRef } from "react";
 import {
   AlertTriangle,
   ArrowDownLeft,
+  ArrowUpRight,
   ArrowRight,
   Building2,
   Calendar,
@@ -83,6 +84,7 @@ import type {
   LunchBlockApi,
   SaveScheduleDayPayload,
   SaveScheduleDayEntryPayload,
+  ScheduleConflictApi,
 } from "../../api/services/schedules.service";
 import PublishSchedulesModal from "./PublishSchedulesModal";
 import {
@@ -118,6 +120,71 @@ interface DayRuleConfig {
   daysOfWeek: number[]; // 0 = Seg ... 4 = Sex
   priorityNames: string[];
   isFallback?: boolean;
+  activityTypeId?: string | null;
+  color?: string | null;
+}
+
+function isSlotMatchingRule(
+  slotState: BlockState | undefined,
+  slotMeta: MergedScheduleBlockMeta | SlotEntryMetadata | undefined,
+  rule: DayRuleConfig
+): boolean {
+  if (!slotState || slotState === "off" || slotState === "absent" || slotState === "lunch") {
+    return false;
+  }
+
+  // Regra de Fallback (ex: Apoio Escola)
+  if (rule.isFallback) {
+    if (slotMeta?.isFallback) return true;
+    if (
+      slotMeta?.activityName &&
+      rule.title &&
+      slotMeta.activityName.trim().toLowerCase() === rule.title.trim().toLowerCase()
+    ) {
+      return true;
+    }
+    // Se não tiver metadados de atividade específica e tiver o mesmo state, conta como fallback
+    if (!slotMeta?.activityName && !slotMeta?.ruleId && !slotMeta?.activityTypeId && slotState === rule.state) {
+      return true;
+    }
+    return false;
+  }
+
+  // Regras específicas (Obrigatória / Facultativa):
+  // 1. Se o bloco está expressamente marcado como fallback, não conta para uma regra específica
+  if (slotMeta?.isFallback) {
+    return false;
+  }
+
+  // 2. Correspondência exata por ruleId
+  if (slotMeta?.ruleId && rule.id && String(slotMeta.ruleId) === String(rule.id)) {
+    return true;
+  }
+
+  // 3. Correspondência exata por activityTypeId
+  if (
+    slotMeta?.activityTypeId &&
+    rule.activityTypeId &&
+    String(slotMeta.activityTypeId) === String(rule.activityTypeId)
+  ) {
+    return true;
+  }
+
+  // 4. Correspondência por nome da atividade / título da regra
+  if (slotMeta?.activityName && rule.title) {
+    const metaName = slotMeta.activityName.trim().toLowerCase();
+    const ruleName = rule.title.trim().toLowerCase();
+    if (metaName === ruleName) {
+      return true;
+    }
+  }
+
+  // 5. Fallback por BlockState genérico apenas se o bloco não tiver metadados específicos de outra atividade
+  if (!slotMeta?.activityName && !slotMeta?.activityTypeId && !slotMeta?.ruleId) {
+    return slotState === rule.state;
+  }
+
+  return false;
 }
 
 interface MatrixGridProps {
@@ -135,6 +202,11 @@ interface MatrixGridProps {
   queryStartDate?: string;
   queryEndDate?: string;
   onRequestRecalculate?: () => void;
+  editModeTrigger?: number;
+  onManualEditsSaved?: (
+    savedDates: string[],
+    remainingConflicts: ScheduleConflictApi[]
+  ) => void;
 }
 
 function cloneMatrix(m: ScheduleMatrix): ScheduleMatrix {
@@ -143,6 +215,27 @@ function cloneMatrix(m: ScheduleMatrix): ScheduleMatrix {
     c[k] = [...v];
   });
   return c;
+}
+
+interface DayEditSnapshot {
+  hadDraft: boolean;
+  matrix: ScheduleMatrix;
+  slotMeta: Record<EntityId, Record<number, MergedScheduleBlockMeta>>;
+}
+
+function cloneDaySlotMeta(
+  meta?: Record<EntityId, Record<number, MergedScheduleBlockMeta>>
+): Record<EntityId, Record<number, MergedScheduleBlockMeta>> {
+  if (!meta) return {};
+  const copy: Record<EntityId, Record<number, MergedScheduleBlockMeta>> = {};
+  Object.entries(meta).forEach(([aid, slots]) => {
+    const slotCopy: Record<number, MergedScheduleBlockMeta> = {};
+    Object.entries(slots || {}).forEach(([s, m]) => {
+      slotCopy[Number(s)] = { ...m };
+    });
+    copy[aid] = slotCopy;
+  });
+  return copy;
 }
 
 function areRowsEqual(r1?: BlockState[], r2?: BlockState[]): boolean {
@@ -163,11 +256,20 @@ export default function MatrixGrid({
   queryStartDate,
   queryEndDate,
   onRequestRecalculate,
+  editModeTrigger,
+  onManualEditsSaved,
 }: MatrixGridProps) {
   const { selectedSchoolId, selectedSchool, agrupamento } = useSchool();
   const { role } = useAuth();
   const isAdmin = role === "admin";
   const [editMode, setEditMode] = useState(false);
+
+  // Ativar modo de edição automaticamente quando solicitado externamente (ex: através do banner de alertas)
+  useEffect(() => {
+    if (editModeTrigger) {
+      setEditMode(true);
+    }
+  }, [editModeTrigger]);
   // Persisted/confirmed schedules per dayOffset
   const [savedMatricesByDay, setSavedMatricesByDay] = useState<
     Record<number, ScheduleMatrix>
@@ -186,6 +288,7 @@ export default function MatrixGrid({
 
   // Baseline das matrizes do servidor no momento em que a edição/rascunho começou (para deteção cirúrgica de conflitos)
   const baselineMatricesRef = useRef<Record<number, ScheduleMatrix>>({});
+  const [undoStackByDay, setUndoStackByDay] = useState<Record<number, DayEditSnapshot[]>>({});
   // Conflitos detetados entre o servidor e rascunhos locais ativos
   const [conflictsByDay, setConflictsByDay] = useState<
     Record<number, { assistantNames: string[]; freshServerMatrix: ScheduleMatrix }>
@@ -199,6 +302,7 @@ export default function MatrixGrid({
     setCopiedFromByDay({});
     setConflictsByDay({});
     baselineMatricesRef.current = {};
+    setUndoStackByDay({});
     setEditMode(false);
     setIsPainting(false);
     setPaintAid(null);
@@ -238,6 +342,7 @@ export default function MatrixGrid({
       setCopiedFromByDay({});
       setConflictsByDay({});
       baselineMatricesRef.current = {};
+    setUndoStackByDay({});
       setEditMode(false);
       setIsPainting(false);
       setPaintAid(null);
@@ -345,9 +450,16 @@ const [publishModalState, setPublishModalState] = useState<{
       ) {
         existingIds.add(String(tr.assistant_id));
         const asstUser = tr.assistant?.user;
-        const fullName = asstUser
+        const nameFromUser = asstUser
           ? `${asstUser.first_name} ${asstUser.last_name}`.trim()
-          : `Assistente #${tr.assistant_id.slice(0, 6)}`;
+          : "";
+        const nameFromResource =
+          tr.assistant?.name?.trim() ||
+          `${tr.assistant?.first_name ?? ""} ${tr.assistant?.last_name ?? ""}`.trim();
+        const fullName =
+          nameFromUser ||
+          nameFromResource ||
+          `Assistente #${tr.assistant_id.slice(0, 6)}`;
         list.push({
           id: tr.assistant_id,
           name: fullName,
@@ -365,7 +477,7 @@ const [publishModalState, setPublishModalState] = useState<{
           is_active: true,
           schedule_profiles: (tr.assistant as any)?.schedule_profiles || [],
           assistant_exceptions: (tr.assistant as any)?.assistant_exceptions || [],
-        });
+        } as any);
       }
     });
 
@@ -423,6 +535,13 @@ const [publishModalState, setPublishModalState] = useState<{
         (at) => String(at.id) === String(rule.activity_type_id)
       );
       const actName = actType?.name || "Regra de Cobertura";
+      const isLunchSurveillance =
+        actName.toLowerCase().includes("vigilância almoço") ||
+        actName.toLowerCase().includes("vigilancia almoco");
+      const actColor =
+        isLunchSurveillance && (actType?.color === "#EF4444" || !actType?.color)
+          ? "#A855F7"
+          : actType?.color || null;
       return {
         id: String(rule.id),
         title: actName,
@@ -436,8 +555,17 @@ const [publishModalState, setPublishModalState] = useState<{
           .sort((a, b) => a.priority - b.priority)
           .map((a) => `${a.priority}º ${a.name.split(" ")[0]}`),
         isFallback: false,
+        activityTypeId: rule.activity_type_id ? String(rule.activity_type_id) : (actType?.id ? String(actType.id) : null),
+        color: actColor,
       };
     });
+
+    rules.sort(
+      (a, b) =>
+        a.startSlot - b.startSlot ||
+        a.endSlot - b.endSlot ||
+        a.title.localeCompare(b.title, "pt")
+    );
 
     // Adiciona exatamente UMA atividade de Fallback (ex: Apoio Escola) para estar disponível na lista de regras para pintar
     const fallbackActivities = activityTypes.filter(
@@ -468,6 +596,8 @@ const [publishModalState, setPublishModalState] = useState<{
       daysOfWeek: [0, 1, 2, 3, 4],
       priorityNames: ["Todos os Assistentes"],
       isFallback: true,
+      activityTypeId: primaryFallback ? String(primaryFallback.id) : null,
+      color: primaryFallback?.color || null,
     });
 
     return rules;
@@ -781,7 +911,6 @@ const [publishModalState, setPublishModalState] = useState<{
   // Limites de horário fixos de cada assistente para a data atual (independentemente das tarefas pintadas em rascunho)
   const fixedShiftBoundsByAssistant = useMemo(() => {
     const map: Record<EntityId, ReturnType<typeof resolveAssistantShiftBounds>> = {};
-    const copiedInfo = copiedFromByDay[dayOffset];
 
     activeAssistants.forEach((assistant) => {
       const bounds = resolveAssistantShiftBounds({
@@ -792,7 +921,6 @@ const [publishModalState, setPublishModalState] = useState<{
         viewEndSlot,
         profiles: profilesByAssistant[String(assistant.id)],
         exceptions: exceptionsByAssistant[String(assistant.id)],
-        copiedSourceRow: copiedInfo?.sourcePlannedMatrix?.[assistant.id],
         baseDayRow: baseDayMatrix[assistant.id],
         schedulesList,
         lunchBlocksForDate: lunchBlocksByDate[dayInfo.isoDate],
@@ -810,7 +938,6 @@ const [publishModalState, setPublishModalState] = useState<{
     viewEndSlot,
     profilesByAssistant,
     exceptionsByAssistant,
-    copiedFromByDay,
     dayOffset,
     baseDayMatrix,
     schedulesList,
@@ -869,6 +996,88 @@ const [publishModalState, setPublishModalState] = useState<{
     return () => window.removeEventListener("mouseup", stop);
   }, []);
 
+  function pushUndoSnapshotForCurrentDay() {
+    const hadDraft = Boolean(draftMatricesByDay[dayOffset]);
+    const currentMatrix = draftMatricesByDay[dayOffset] ?? baseDayMatrix;
+    const currentMeta = draftSlotMetaByDay[dayOffset] ?? {};
+    const snapshot: DayEditSnapshot = {
+      hadDraft,
+      matrix: cloneMatrix(currentMatrix),
+      slotMeta: cloneDaySlotMeta(currentMeta),
+    };
+    setUndoStackByDay((prev) => {
+      const dayStack = prev[dayOffset] ?? [];
+      return {
+        ...prev,
+        [dayOffset]: [...dayStack.slice(-49), snapshot],
+      };
+    });
+  }
+
+  function undoLastDayEdit() {
+    if (!canEditCurrentDay) return;
+    const dayStack = undoStackByDay[dayOffset];
+    if (!dayStack || dayStack.length === 0) return;
+
+    const lastSnapshot = dayStack[dayStack.length - 1];
+    const remainingStack = dayStack.slice(0, -1);
+
+    setUndoStackByDay((prev) => ({
+      ...prev,
+      [dayOffset]: remainingStack,
+    }));
+
+    if (!lastSnapshot.hadDraft) {
+      delete baselineMatricesRef.current[dayOffset];
+      setDraftMatricesByDay((prev) => {
+        const copy = { ...prev };
+        delete copy[dayOffset];
+        return copy;
+      });
+      setDraftSlotMetaByDay((prev) => {
+        const copy = { ...prev };
+        delete copy[dayOffset];
+        return copy;
+      });
+    } else {
+      setDraftMatricesByDay((prev) => ({
+        ...prev,
+        [dayOffset]: cloneMatrix(lastSnapshot.matrix),
+      }));
+      setDraftSlotMetaByDay((prev) => ({
+        ...prev,
+        [dayOffset]: cloneDaySlotMeta(lastSnapshot.slotMeta),
+      }));
+    }
+  }
+
+  const undoLastDayEditRef = useRef(undoLastDayEdit);
+  undoLastDayEditRef.current = undoLastDayEdit;
+
+  useEffect(() => {
+    if (!canEditCurrentDay || showFinishModal || showDiscardConfirmModal) return;
+
+    const handleKeyDown = (e: KeyboardEvent) => {
+      const target = e.target as HTMLElement | null;
+      if (
+        target &&
+        (target.tagName === "INPUT" ||
+          target.tagName === "TEXTAREA" ||
+          target.isContentEditable)
+      ) {
+        return;
+      }
+
+      if ((e.ctrlKey || e.metaKey) && !e.shiftKey && e.key.toLowerCase() === "z") {
+        e.preventDefault();
+        undoLastDayEditRef.current();
+      }
+    };
+
+    window.addEventListener("keydown", handleKeyDown);
+    return () => window.removeEventListener("keydown", handleKeyDown);
+  }, [canEditCurrentDay, showFinishModal, showDiscardConfirmModal]);
+
     function toggleBlockLockAtSlot(aid: EntityId, targetSlot: number) {
     if (!canEditCurrentDay) return;
     if (!baselineMatricesRef.current[dayOffset]) {
@@ -895,6 +1104,7 @@ const [publishModalState, setPublishModalState] = useState<{
 
     if (!targetBlock) return;
 
+    pushUndoSnapshotForCurrentDay();
     const newIsLocked = !Boolean(targetBlock.isLocked);
 
     setDraftMatricesByDay((prev) => {
@@ -977,11 +1187,14 @@ function paintSlot(aid: EntityId, slot: number) {
                 mapActivityToBlockState(at.name, at.is_fallback) === paintType
             );
 
-        const isFallbackAct = Boolean(activeRule?.isFallback || matchedAct?.is_fallback || paintType === "work");
+        const isFallbackAct = activeRule
+          ? Boolean(activeRule.isFallback)
+          : Boolean(matchedAct?.is_fallback || (!matchedAct && paintType === "work"));
+
         assistantMeta[slot] = {
           activityName: activeRule?.title || matchedAct?.name || (isFallbackAct ? "Apoio Escola" : defaultLabel) || "Atividade",
           activityColor: matchedAct?.color || (isFallbackAct ? "#3B82F6" : undefined),
-          activityTypeId: matchedAct?.id || null,
+          activityTypeId: matchedAct?.id || activeRule?.activityTypeId || null,
           ruleId: activeRule?.isFallback ? null : (activeRule?.id ? String(activeRule.id) : null),
           isFallback: isFallbackAct,
         };
@@ -997,6 +1210,12 @@ function paintSlot(aid: EntityId, slot: number) {
 
   function discardDayDraft(offsetToDiscard: number) {
     delete baselineMatricesRef.current[offsetToDiscard];
+    setUndoStackByDay((prev) => {
+      if (!prev[offsetToDiscard]) return prev;
+      const copy = { ...prev };
+      delete copy[offsetToDiscard];
+      return copy;
+    });
     setConflictsByDay((prev) => {
       if (!prev[offsetToDiscard]) return prev;
       const copy = { ...prev };
@@ -1021,139 +1240,48 @@ function paintSlot(aid: EntityId, slot: number) {
   }
 
   // Find next open future day for default picker value
-  function findNextOpenFutureIso(excludeIso: string): string {
-    for (let off = Math.max(0, dayOffset + 1); off <= 120; off++) {
-      const iso = getIsoDateFromOffset(off);
-      if (iso !== excludeIso && getStatusForIsoDate(iso).isOpen) {
-        return iso;
-      }
-    }
-    return getIsoDateFromOffset(1);
-  }
 
-  function findPreviousOpenIso(excludeIso: string): string {
-    for (let off = dayOffset - 1; off >= -90; off--) {
-      const iso = getIsoDateFromOffset(off);
-      if (iso !== excludeIso && getStatusForIsoDate(iso).isOpen) {
-        return iso;
-      }
-    }
-    return getIsoDateFromOffset(-1);
-  }
 
-  function openCopyScheduleModal(preferredDirection?: "to_future" | "from_other") {
-    const dir =
-      preferredDirection ??
-      (isPastDay || !editMode ? "to_future" : "from_other");
-    setCopyDirection(dir);
-    if (dir === "to_future") {
-      setCopyPickerIsoDate(findNextOpenFutureIso(dayInfo.isoDate));
-    } else {
-      setCopyPickerIsoDate(findPreviousOpenIso(dayInfo.isoDate));
-    }
-    setShowCopyModal(true);
-  }
-
-  // Handle copying a schedule between sourceOffset and targetOffset
-  function handleConfirmCopySchedule() {
-    if (!copyPickerIsoDate) return;
-    const pickedOffset = getOffsetFromIsoDate(copyPickerIsoDate);
-
-    const sourceOffset =
-      copyDirection === "to_future" ? dayOffset : pickedOffset;
-    const targetOffset =
-      copyDirection === "to_future" ? pickedOffset : dayOffset;
-
-    const targetInfo = getDateInfo(targetOffset);
-    const targetStatus = getStatusForIsoDate(targetInfo.isoDate);
-
-    if (targetOffset < 0) {
-      notify.error(
-        "Não é possível copiar uma escala para um dia no passado.",
-        "Data de Destino Inválida"
-      );
-      return;
-    }
-
-    if (!targetStatus.isOpen) {
-      notify.error(
-        "A escola encontra-se encerrada na data de destino selecionada.",
-        "Escola Encerrada"
-      );
-      return;
-    }
-
-    const sourceMatrix =
-      draftMatricesByDay[sourceOffset] ??
-      getCommittedMatrixForDay(sourceOffset);
-
-    const sourceFullPlanned: ScheduleMatrix = {};
-    const nextTargetDraft: ScheduleMatrix = {};
-
-    activeAssistants.forEach((a) => {
-      const sourceRow = sourceMatrix[a.id] || Array(96).fill("off");
-      const effectiveSourceTasks = [...sourceRow];
-
-      sourceFullPlanned[a.id] = effectiveSourceTasks;
-
-      const targetAbsent = checkAssistantAbsenceOnDate(
-        a,
-        targetInfo.isoDate,
-        absencesRes?.data || []
-      );
-      const targetFixedBounds = fixedShiftBoundsByAssistant[a.id];
-      const isTargetShiftCovered =
-        targetAbsent.absent &&
-        targetFixedBounds &&
-        targetAbsent.startSlot !== undefined &&
-        targetAbsent.endSlot !== undefined &&
-        targetAbsent.startSlot <= targetFixedBounds.startSlot &&
-        targetAbsent.endSlot >= targetFixedBounds.endSlot;
-
-      if (targetAbsent.absent && (targetAbsent.isFullDay || isTargetShiftCovered)) {
-        const bounds = getShiftBoundsFromRow(
-          effectiveSourceTasks,
-          targetStatus.viewStartSlot,
-          targetStatus.viewEndSlot
-        );
-        const absRow: BlockState[] = Array(96).fill("off");
-        for (let i = bounds.startSlot; i < bounds.endSlot; i++) {
-          absRow[i] = "absent";
-        }
-        nextTargetDraft[a.id] = absRow;
-      } else {
-        nextTargetDraft[a.id] = [...effectiveSourceTasks];
-      }
-    });
-
-    if (!baselineMatricesRef.current[targetOffset]) {
-      baselineMatricesRef.current[targetOffset] = cloneMatrix(getCommittedMatrixForDay(targetOffset));
-    }
-
-    setDraftMatricesByDay((prev) => ({
-      ...prev,
-      [targetOffset]: nextTargetDraft,
-    }));
-    setCopiedFromByDay((prev) => ({
-      ...prev,
-      [targetOffset]: {
-        sourceOffset,
-        sourcePlannedMatrix: sourceFullPlanned,
-      },
-    }));
-    setShowCopyModal(false);
-
-    // Ensure Edit Mode is enabled and navigate to targetOffset if copying to a future day
-    setEditMode(true);
-    if (targetOffset !== dayOffset && onChangeDayOffset) {
-      onChangeDayOffset(targetOffset);
-    }
-
-    const srcInfo = getDateInfo(sourceOffset);
-    notify.success(
-      `Horário de ${srcInfo.dayName} (${srcInfo.dateStr}) copiado para ${targetInfo.dayName} (${targetInfo.dateStr}). Revê e clica em "Concluir Edição" para guardar.`,
-      "Horário Copiado"
+  function findOutgoingTransfer(
+    assistantId: string | number,
+    isoDate: string
+  ) {
+    return temporaryAssignments.find(
+      (tr) =>
+        String(tr.assistant_id) === String(assistantId) &&
+        String(tr.origin_school_id) === String(selectedSchoolId) &&
+        tr.valid_from <= isoDate &&
+        (!tr.valid_until || tr.valid_until >= isoDate)
     );
+  }
+
+  function getTransferWindow(tr: { start_time?: string | null; end_time?: string | null }) {
+    if (!tr.start_time || !tr.end_time) return null;
+    const startSlot = timeToSlotIndex(tr.start_time);
+    const endSlot = timeToSlotIndex(tr.end_time);
+    return endSlot > startSlot ? { startSlot, endSlot } : null;
+  }
+
+  function isPartialOutgoingTransfer(
+    tr: { start_time?: string | null; end_time?: string | null },
+    assistantId: string | number
+  ) {
+    const win = getTransferWindow(tr);
+    if (!win) return false;
+    const fb = fixedShiftBoundsByAssistant[assistantId];
+    if (!fb) return true;
+    return win.startSlot > fb.startSlot || win.endSlot < fb.endSlot;
+  }
+
+  function isSlotInPartialTransfer(
+    assistantId: string | number,
+    isoDate: string,
+    slot: number
+  ) {
+    const tr = findOutgoingTransfer(assistantId, isoDate);
+    if (!tr || !isPartialOutgoingTransfer(tr, assistantId)) return false;
+    const win = getTransferWindow(tr);
+    return !!win && slot >= win.startSlot && slot < win.endSlot;
   }
 
   // Split assistants into Working vs. Absent Today (at the bottom, disabled)
@@ -1197,15 +1325,12 @@ function paintSlot(aid: EntityId, slot: number) {
       }
 
       // 2. Se for um assistente desta escola mas tiver transferência de saída hoje para outra escola:
-      const outgoingTransfer = temporaryAssignments.find(
-        (tr) =>
-          String(tr.assistant_id) === String(a.id) &&
-          String(tr.origin_school_id) === String(selectedSchoolId) &&
-          tr.valid_from <= dayInfo.isoDate &&
-          (!tr.valid_until || tr.valid_until >= dayInfo.isoDate)
-      );
+      const outgoingTransfer = findOutgoingTransfer(a.id, dayInfo.isoDate);
 
-      if (outgoingTransfer) {
+      if (
+        outgoingTransfer &&
+        !isPartialOutgoingTransfer(outgoingTransfer, a.id)
+      ) {
         const destName =
           outgoingTransfer.destination_school?.name || "outra escola";
         const reason = `Transferido(a) temporariamente para ${destName}`;
@@ -1290,6 +1415,15 @@ function paintSlot(aid: EntityId, slot: number) {
       }
     });
 
+    absent.sort((a, b) => {
+      const slotA = a.shiftBounds.startSlot ?? 999;
+      const slotB = b.shiftBounds.startSlot ?? 999;
+      if (slotA !== slotB) {
+        return slotA - slotB;
+      }
+      return a.assistant.name.localeCompare(b.assistant.name);
+    });
+
     return { workingAssistants: working, absentAssistants: absent };
   }, [
     activeAssistants,
@@ -1307,16 +1441,51 @@ function paintSlot(aid: EntityId, slot: number) {
   ]);
 
   const { regularAssistants, transferredAssistants } = useMemo(() => {
-    const regular = workingAssistants.filter((a) => !a.is_temporary_transfer);
-    const transferred = workingAssistants.filter((a) => a.is_temporary_transfer);
+    const sortByEntry = (list: typeof activeAssistants) => {
+      return [...list].sort((a, b) => {
+        const boundsA =
+          fixedShiftBoundsByAssistant[a.id] ||
+          getShiftBoundsFromRow(
+            effectiveMatrix[a.id] || [],
+            viewStartSlot,
+            viewEndSlot
+          );
+        const boundsB =
+          fixedShiftBoundsByAssistant[b.id] ||
+          getShiftBoundsFromRow(
+            effectiveMatrix[b.id] || [],
+            viewStartSlot,
+            viewEndSlot
+          );
+        const slotA = boundsA.startSlot ?? 999;
+        const slotB = boundsB.startSlot ?? 999;
+        if (slotA !== slotB) {
+          return slotA - slotB;
+        }
+        return a.name.localeCompare(b.name);
+      });
+    };
+
+    const regular = sortByEntry(workingAssistants.filter((a) => !a.is_temporary_transfer));
+    const transferred = sortByEntry(workingAssistants.filter((a) => a.is_temporary_transfer));
     return { regularAssistants: regular, transferredAssistants: transferred };
-  }, [workingAssistants]);
+  }, [workingAssistants, fixedShiftBoundsByAssistant, effectiveMatrix, viewStartSlot, viewEndSlot]);
 
   // Evaluate rules & warnings for any given dayOffset + matrix
-  function evaluateDaySchedule(targetOffset: number, mat: ScheduleMatrix) {
+  function evaluateDaySchedule(
+    targetOffset: number,
+    mat: ScheduleMatrix,
+    targetSlotMeta?: Record<EntityId, Record<number, MergedScheduleBlockMeta>>
+  ) {
     const info = getDateInfo(targetOffset);
     const targetStatus = getStatusForIsoDate(info.isoDate);
     const rules = getRulesForDow(info.dow);
+    const activeMeta =
+      targetSlotMeta ??
+      (targetOffset === dayOffset
+        ? effectiveSlotMetaByAssistant
+        : slotMetaByAssistant);
+
     const workingOnDay = activeAssistants.filter((a) => {
       // 1. Assistente externo cedido temporariamente a esta escola
       if (a.is_temporary_transfer) {
@@ -1337,14 +1506,10 @@ function paintSlot(aid: EntityId, slot: number) {
       }
 
       // 2. Assistente desta escola com transferência de saída hoje para outra escola
-      const isTransferredOut = temporaryAssignments.some(
-        (tr) =>
-          String(tr.assistant_id) === String(a.id) &&
-          String(tr.origin_school_id) === String(selectedSchoolId) &&
-          tr.valid_from <= info.isoDate &&
-          (!tr.valid_until || tr.valid_until >= info.isoDate)
-      );
-      if (isTransferredOut) return false;
+      const outgoingToday = findOutgoingTransfer(a.id, info.isoDate);
+      if (outgoingToday && !isPartialOutgoingTransfer(outgoingToday, a.id)) {
+        return false;
+      }
 
       // 3. Ausência de dia completo (ou turno completo coberto pela ausência)
       const absInfo = checkAssistantAbsenceOnDate(
@@ -1377,7 +1542,8 @@ function paintSlot(aid: EntityId, slot: number) {
         let countAtSlot = 0;
         workingOnDay.forEach((a) => {
           const st = mat[a.id]?.[s];
-          if (st === rule.state) {
+          const m = activeMeta?.[a.id]?.[s];
+          if (isSlotMatchingRule(st, m, rule)) {
             countAtSlot++;
             assignedNamesSet.add(a.name.split(" ")[0]);
           }
@@ -1391,7 +1557,11 @@ function paintSlot(aid: EntityId, slot: number) {
       if (rule.isFallback) {
         workingOnDay.forEach((a) => {
           const row = mat[a.id] || [];
-          if (row.some((st) => st === rule.state)) {
+          const aMeta = activeMeta?.[a.id];
+          const hasFallback = row.some((st, s) =>
+            isSlotMatchingRule(st, aMeta?.[s], rule)
+          );
+          if (hasFallback) {
             totalAssignedAnySlot++;
           }
         });
@@ -1641,7 +1811,10 @@ function paintSlot(aid: EntityId, slot: number) {
         if (endSlot > startSlot) {
           const gapSlots: number[] = [];
           for (let s = startSlot; s < endSlot; s++) {
-          if (row[s] === "off") {
+          if (
+            row[s] === "off" &&
+            !isSlotInPartialTransfer(a.id, info.isoDate, s)
+          ) {
             gapSlots.push(s);
           }
         }
@@ -1677,16 +1850,23 @@ function paintSlot(aid: EntityId, slot: number) {
           }
         }
 
-        const absTimeStr = `${TIME_SLOTS[absInfo.startSlot ?? 0]}–${
-          TIME_SLOTS[absInfo.endSlot ?? 96]
-        }`;
+        const absStartSlot = absInfo.startSlot ?? 0;
+        const absEndSlot = absInfo.endSlot ?? 96;
+        const isFullDayAbs =
+          Boolean(absInfo.isFullDay) || (absStartSlot <= 0 && absEndSlot >= 96);
+        const absTimeStr = isFullDayAbs
+          ? "dia inteiro"
+          : `${TIME_SLOTS[absStartSlot] ?? "00:00"}–${TIME_SLOTS[absEndSlot] ?? "24:00"}`;
+        const absPeriodPhrase = isFullDayAbs
+          ? "de dia inteiro"
+          : `das ${absTimeStr}`;
 
         if (conflictSlots > 0) {
           warnings.push({
             id: `absence-conflict-${a.id}`,
             severity: "warning",
             title: `Atividade atribuída durante falta prevista: ${a.name}`,
-            detail: `Tem ausência registada (${absInfo.reason}) das ${absTimeStr}, mas tem ${formatDurationSlots(
+            detail: `Tem ausência registada (${absInfo.reason}) ${absPeriodPhrase}, mas tem ${formatDurationSlots(
               conflictSlots
             )} com atividades atribuídas.`,
           });
@@ -1695,7 +1875,7 @@ function paintSlot(aid: EntityId, slot: number) {
             id: `absence-info-${a.id}`,
             severity: "info",
             title: `Ausência registada: ${a.name}`,
-            detail: `Tem ausência prevista das ${absTimeStr} (${absInfo.reason}).`,
+            detail: `Tem ausência prevista ${absPeriodPhrase} (${absInfo.reason}).`,
           });
         }
       }
@@ -1705,10 +1885,16 @@ function paintSlot(aid: EntityId, slot: number) {
   }
 
   const { ruleEvaluations, liveWarnings } = useMemo(
-    () => evaluateDaySchedule(dayOffset, effectiveMatrix),
+    () =>
+      evaluateDaySchedule(
+        dayOffset,
+        effectiveMatrix,
+        effectiveSlotMetaByAssistant
+      ),
     [
       dayOffset,
       effectiveMatrix,
+      effectiveSlotMetaByAssistant,
       activeAssistants,
       dayRulesCatalog,
       absencesRes,
@@ -1789,7 +1975,24 @@ function paintSlot(aid: EntityId, slot: number) {
           });
         }
 
-        const evalResult = evaluateDaySchedule(offset, draft);
+        const draftMetaForOffset: Record<
+          EntityId,
+          Record<number, MergedScheduleBlockMeta>
+        > = {};
+        if (draftDayMeta) {
+          activeAssistants.forEach((a) => {
+            draftMetaForOffset[a.id] = {
+              ...(baseDayMeta[a.id] || {}),
+              ...(draftDayMeta[a.id] || {}),
+            };
+          });
+        }
+
+        const evalResult = evaluateDaySchedule(
+          offset,
+          draft,
+          draftDayMeta ? draftMetaForOffset : baseDayMeta
+        );
         const copiedMeta = copiedFromByDay[offset];
         const copiedFromInfo = copiedMeta
           ? getDateInfo(copiedMeta.sourceOffset)
@@ -1890,6 +2093,51 @@ function paintSlot(aid: EntityId, slot: number) {
     try {
       await saveDaysMutation.mutateAsync({ days: daysToSave });
 
+      // Reavaliar regras obrigatórias dos dias guardados para atualizar/limpar o banner de défices
+      const savedDates: string[] = [];
+      const updatedConflictsForSavedDays: ScheduleConflictApi[] = [];
+
+      offsets.forEach((offset) => {
+        const date = getIsoDateFromOffset(offset);
+        savedDates.push(date);
+        const matrix = draftMatricesByDay[offset];
+        const draftDayMeta = draftSlotMetaByDay[offset];
+        const mergedMeta: Record<EntityId, Record<number, MergedScheduleBlockMeta>> = {};
+
+        activeAssistants.forEach((a) => {
+          mergedMeta[a.id] = {
+            ...(slotMetaByAssistant[a.id] || {}),
+            ...(draftDayMeta?.[a.id] || {}),
+          };
+        });
+
+        const { ruleEvaluations: savedEvals } = evaluateDaySchedule(
+          offset,
+          matrix,
+          mergedMeta
+        );
+
+        savedEvals.forEach((ev) => {
+          if (!ev.isFallback && !ev.isMet && ev.type === "mandatory") {
+            updatedConflictsForSavedDays.push({
+              date,
+              rule_id: String(ev.id),
+              activity_type_id: ev.activityTypeId ? String(ev.activityTypeId) : "",
+              activity_name: ev.title,
+              period_start: TIME_SLOTS[ev.startSlot] ?? "00:00",
+              period_end: TIME_SLOTS[ev.endSlot] ?? "24:00",
+              required: ev.min,
+              assigned: ev.assigned,
+              missing: Math.max(0, ev.min - ev.assigned),
+              skipped: [],
+              transfer_candidates: [],
+            });
+          }
+        });
+      });
+
+      onManualEditsSaved?.(savedDates, updatedConflictsForSavedDays);
+
       setSavedMatricesByDay((prev) => ({
         ...prev,
         ...draftMatricesByDay,
@@ -1898,6 +2146,7 @@ function paintSlot(aid: EntityId, slot: number) {
       setDraftSlotMetaByDay({});
       setConflictsByDay({});
       baselineMatricesRef.current = {};
+    setUndoStackByDay({});
       setShowFinishModal(false);
       setEditMode(false);
       setIsPainting(false);
@@ -1940,7 +2189,8 @@ function paintSlot(aid: EntityId, slot: number) {
   }`;
 
   const printableWorkingAssistants: PrintableAssistantSchedule[] = useMemo(() => {
-    return workingAssistants.map((assistant) => {
+    const allWorkingSorted = [...regularAssistants, ...transferredAssistants];
+    return allWorkingSorted.map((assistant) => {
       const rowSlots = effectiveMatrix[assistant.id] || [];
       const shiftBounds: AssistantResolvedShiftBounds =
         fixedShiftBoundsByAssistant[assistant.id] ||
@@ -1956,7 +2206,7 @@ function paintSlot(aid: EntityId, slot: number) {
         blocks,
       };
     });
-  }, [workingAssistants, fixedShiftBoundsByAssistant, effectiveMatrix, effectiveSlotMetaByAssistant, viewStartSlot, viewEndSlot]);
+  }, [regularAssistants, transferredAssistants, fixedShiftBoundsByAssistant, effectiveMatrix, effectiveSlotMetaByAssistant, viewStartSlot, viewEndSlot]);
 
   const printableAbsentAssistants: PrintableAbsentAssistant[] = useMemo(() => {
     return absentAssistants.map((item) => ({
@@ -2044,10 +2294,30 @@ function paintSlot(aid: EntityId, slot: number) {
                     shiftBounds.absenceEndSlot > shiftBounds.absenceStartSlot &&
                     clampedAbsenceEnd > clampedAbsenceStart;
                   const absenceRangeStr = hasAbsenceBounds
-                    ? `${TIME_SLOTS[shiftBounds.absenceStartSlot!]}-${
-                        TIME_SLOTS[shiftBounds.absenceEndSlot!]
-                      }`
+                    ? shiftBounds.absenceStartSlot! <= 0 && shiftBounds.absenceEndSlot! >= 96
+                      ? "Dia inteiro"
+                      : `${TIME_SLOTS[shiftBounds.absenceStartSlot!] ?? "00:00"}-${
+                          TIME_SLOTS[shiftBounds.absenceEndSlot!] ?? "24:00"
+                        }`
                     : "";
+
+                  const partialTransfer = (() => {
+                    const tr = findOutgoingTransfer(assistant.id, dayInfo.isoDate);
+                    if (!tr || !isPartialOutgoingTransfer(tr, assistant.id)) {
+                      return null;
+                    }
+                    const win = getTransferWindow(tr);
+                    if (!win) return null;
+                    const startSlot = Math.max(win.startSlot, viewStartSlot);
+                    const endSlot = Math.min(win.endSlot, viewEndSlot);
+                    if (endSlot <= startSlot) return null;
+                    return {
+                      startSlot,
+                      endSlot,
+                      rangeStr: `${TIME_SLOTS[win.startSlot]}–${TIME_SLOTS[win.endSlot]}`,
+                      destName: tr.destination_school?.name || "outra escola",
+                    };
+                  })();
 
                   return (
                     <div
@@ -2091,6 +2361,15 @@ function paintSlot(aid: EntityId, slot: number) {
                               >
                                 <span className="inline-flex items-center text-blue-600 dark:text-blue-400 shrink-0">
                                   <ArrowDownLeft size={11} />
+                                </span>
+                              </ActionTooltip>
+                            )}
+                            {partialTransfer && (
+                              <ActionTooltip
+                                content={`Cedência temporária para ${partialTransfer.destName} (${partialTransfer.rangeStr})`}
+                              >
+                                <span className="inline-flex items-center text-blue-600 dark:text-blue-400 shrink-0">
+                                  <ArrowUpRight size={11} />
                                 </span>
                               </ActionTooltip>
                             )}
@@ -2160,6 +2439,29 @@ function paintSlot(aid: EntityId, slot: number) {
                             />
                           ))}
                         </div>
+
+                        {partialTransfer && (
+                          <div
+                            className="absolute inset-y-1 bg-blue-500/10 border border-dashed border-blue-500/40 rounded-lg flex items-center justify-center px-2 pointer-events-none z-0 overflow-hidden"
+                            style={{
+                              left: `${
+                                ((partialTransfer.startSlot - viewStartSlot) /
+                                  viewSlotsCount) *
+                                100
+                              }%`,
+                              width: `${
+                                ((partialTransfer.endSlot -
+                                  partialTransfer.startSlot) /
+                                  viewSlotsCount) *
+                                100
+                              }%`,
+                            }}
+                          >
+                            <span className="text-[10px] font-medium text-blue-700 dark:text-blue-300 truncate">
+                              Cedência temporária para {partialTransfer.destName} · {partialTransfer.rangeStr}
+                            </span>
+                          </div>
+                        )}
 
                         {/* In Edit Mode: Shift Background Container Frame (Verde) */}
                         {canEditCurrentDay &&
@@ -2307,7 +2609,9 @@ function paintSlot(aid: EntityId, slot: number) {
                             hoveredLockTarget.slot >= b.start &&
                             hoveredLockTarget.slot < b.start + b.count;
 
-                          const isMatchesSpotlight = b.state === paintType;
+                          const isMatchesSpotlight = highlightedRule
+                            ? isSlotMatchingRule(b.state, b.meta, highlightedRule)
+                            : b.state === paintType;
                           const spotlightClass = isSpotlightActive
                             ? isMatchesSpotlight
                               ? "opacity-100 ring-2 ring-white/80 shadow-sm z-10"
@@ -2493,6 +2797,7 @@ function paintSlot(aid: EntityId, slot: number) {
                                           toggleBlockLockAtSlot(assistant.id, slot);
                                           return;
                                         }
+                                        pushUndoSnapshotForCurrentDay();
                                         setIsPainting(true);
                                         setPaintAid(assistant.id);
                                         paintSlot(assistant.id, slot);
@@ -2572,9 +2877,9 @@ function paintSlot(aid: EntityId, slot: number) {
 
   return (
     <TooltipProvider delayDuration={60}>
-      <Card className="overflow-hidden border-border bg-card shadow-xs">
+      <Card id="interactive-matrix-card" className="overflow-hidden border-border bg-card shadow-xs">
         {/* Top Header */}
-        <div className="px-4 py-3 border-b border-border flex items-center justify-between gap-3 flex-wrap">
+        <div className="px-4 py-3 border-b border-border flex flex-col sm:flex-row sm:items-center justify-between gap-3">
           <div className="flex items-center gap-3 flex-wrap">
             <div>
               <div className="flex items-center gap-2 flex-wrap">
@@ -2701,38 +3006,13 @@ function paintSlot(aid: EntityId, slot: number) {
             )}
           </div>
 
-          <div className="flex items-center gap-2 flex-wrap">
+          <div className="flex items-center gap-1.5 sm:gap-2 flex-wrap sm:flex-nowrap">
             {/* GRUPO 1: FERRAMENTAS DE HORÁRIO, IMPRESSÃO E EXPORTAÇÃO */}
             {!isDayLoading &&
               !editMode &&
               schoolStatus.isOpen &&
               (hasScheduleForCurrentDay || canEditCurrentDay) && (
                 <div className="flex items-center rounded-lg border border-border bg-card p-0.5 shadow-2xs">
-                  {/* Botão Copiar Horário */}
-                  <ActionTooltip
-                    content={
-                      isPastDay
-                        ? "Copiar a escala deste dia para um dia futuro"
-                        : "Copiar horário entre dias"
-                    }
-                  >
-                    <button
-                      type="button"
-                      onClick={() =>
-                        openCopyScheduleModal(
-                          isPastDay ? "to_future" : "from_other"
-                        )
-                      }
-                      className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-md text-xs font-medium text-foreground/80 hover:text-foreground hover:bg-muted/80 transition-colors cursor-pointer"
-                    >
-                      <Copy size={12} />
-                      <span>
-                        {isPastDay ? "Copiar para Futuro" : "Copiar Horário"}
-                      </span>
-                    </button>
-                  </ActionTooltip>
-
-                  <div className="h-4 w-[1px] bg-border mx-0.5" />
 
                   {/* Botão Imprimir / Exportar (apenas Administrador) */}
                   {isAdmin && (
@@ -2744,10 +3024,11 @@ function paintSlot(aid: EntityId, slot: number) {
                           initialDocModel: "wall",
                         })
                       }
-                      className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-md text-xs font-medium text-foreground/80 hover:text-foreground hover:bg-muted/80 transition-colors cursor-pointer"
+                      className="flex items-center gap-1.5 px-2.5 sm:px-3 py-1.5 rounded-md text-xs font-medium text-foreground/80 hover:text-foreground hover:bg-muted/80 transition-colors cursor-pointer"
                     >
                       <Printer size={12} />
-                      <span>Imprimir / Exportar</span>
+                      <span className="hidden sm:inline">Imprimir / Exportar</span>
+                      <span className="sm:hidden">Imprimir</span>
                     </button>
                   )}
                 </div>
@@ -2768,10 +3049,11 @@ function paintSlot(aid: EntityId, slot: number) {
                             preselectedDate: dayInfo.isoDate,
                           })
                         }
-                        className="flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold hover:brightness-110 transition-all cursor-pointer"
+                        className="flex items-center gap-1.5 px-2.5 sm:px-3 py-1.5 text-xs font-semibold hover:brightness-110 transition-all cursor-pointer"
                       >
                         <Send size={11} />
-                        Publicar Dia
+                        <span className="hidden sm:inline">Publicar Dia</span>
+                        <span className="sm:hidden">Publicar</span>
                       </button>
                     </ActionTooltip>
 
@@ -2831,10 +3113,11 @@ function paintSlot(aid: EntityId, slot: number) {
                           preselectedDate: undefined,
                         })
                       }
-                      className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold border border-border bg-card text-foreground hover:bg-muted hover:border-primary/40 transition-colors cursor-pointer"
+                      className="flex items-center gap-1.5 px-2.5 sm:px-3 py-1.5 rounded-lg text-xs font-semibold border border-border bg-card text-foreground hover:bg-muted hover:border-primary/40 transition-colors cursor-pointer"
                     >
                       <Send size={11} />
-                      Publicar Escalas ({allDraftDays.length})
+                      <span className="hidden sm:inline">Publicar Escalas ({allDraftDays.length})</span>
+                      <span className="sm:hidden">Publicar ({allDraftDays.length})</span>
                     </button>
                   </ActionTooltip>
                 ) : null}
@@ -2850,7 +3133,8 @@ function paintSlot(aid: EntityId, slot: number) {
                   className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-medium border border-border text-muted-foreground hover:text-foreground hover:bg-muted transition-colors cursor-pointer"
                 >
                   <RotateCcw size={11} />
-                  Repor Dia
+                  <span className="hidden sm:inline">Repor Dia</span>
+                  <span className="sm:hidden">Repor</span>
                 </button>
               </ActionTooltip>
             )}
@@ -2869,7 +3153,7 @@ function paintSlot(aid: EntityId, slot: number) {
                   className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-medium border border-border text-muted-foreground hover:text-destructive hover:border-destructive/30 hover:bg-destructive/10 transition-colors cursor-pointer"
                 >
                   <X size={11} />
-                  Cancelar
+                  <span>Cancelar</span>
                 </button>
               </ActionTooltip>
             )}
@@ -2886,22 +3170,39 @@ function paintSlot(aid: EntityId, slot: number) {
                   type="button"
                   disabled={!editMode && isPastDay}
                   onClick={handleClickFinishButton}
-                  className={`flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium border transition-colors disabled:opacity-40 disabled:cursor-not-allowed ${
+                  className={`flex items-center gap-1.5 px-2.5 sm:px-3 py-1.5 rounded-lg text-xs font-medium border transition-colors disabled:opacity-40 disabled:cursor-not-allowed ${
                     editMode
                       ? "bg-primary text-primary-foreground border-primary shadow-xs font-semibold"
-                      : "border-border text-muted-foreground hover:text-foreground hover:border-primary/40"
+                      : "border-border text-muted-foreground hover:text-foreground hover:border-primary/40 bg-card"
                   }`}
                 >
                   <Edit2 size={11} />
-                  {editMode
-                    ? modifiedDaysSummary.length > 0
-                      ? `Sair da Edição (${modifiedDaysSummary.length} ${
-                          modifiedDaysSummary.length === 1
-                            ? "dia alterado"
-                            : "dias alterados"
-                        })`
-                      : "Sair da Edição"
-                    : "Editar Escala"}
+                  {editMode ? (
+                    modifiedDaysSummary.length > 0 ? (
+                      <>
+                        <span className="hidden sm:inline">
+                          Sair da Edição ({modifiedDaysSummary.length} {
+                            modifiedDaysSummary.length === 1
+                              ? "dia alterado"
+                              : "dias alterados"
+                          })
+                        </span>
+                        <span className="sm:hidden">
+                          Sair ({modifiedDaysSummary.length})
+                        </span>
+                      </>
+                    ) : (
+                      <>
+                        <span className="hidden sm:inline">Sair da Edição</span>
+                        <span className="sm:hidden">Sair</span>
+                      </>
+                    )
+                  ) : (
+                    <>
+                      <span className="hidden sm:inline">Editar Escala</span>
+                      <span className="sm:hidden">Editar</span>
+                    </>
+                  )}
                 </button>
               </ActionTooltip>
             )}
@@ -3003,14 +3304,6 @@ function paintSlot(aid: EntityId, slot: number) {
                 )}
                 <button
                   type="button"
-                  onClick={() => openCopyScheduleModal("from_other")}
-                  className="px-3.5 py-2 rounded-lg border border-primary/30 bg-primary/5 text-primary text-xs font-medium hover:bg-primary/15 transition-colors flex items-center gap-1.5"
-                >
-                  <Copy size={13} />
-                  Copiar Horário de Outro Dia
-                </button>
-                <button
-                  type="button"
                   onClick={() => setEditMode(true)}
                   className="px-3.5 py-2 rounded-lg border border-border bg-card text-foreground text-xs font-medium hover:bg-muted transition-colors flex items-center gap-1.5"
                 >
@@ -3068,20 +3361,10 @@ function paintSlot(aid: EntityId, slot: number) {
                   <Eye size={14} />
                   <span>
                     Estás a visualizar um <strong>dia passado</strong> (
-                    {dayInfo.dayName}, {dayInfo.dateStr}). Podes consultar o
-                    horário ou{" "}
-                    <strong>copiá-lo para um dia futuro</strong>.
+                    {dayInfo.dayName}, {dayInfo.dateStr}).
                   </span>
                 </div>
                 <div className="flex items-center gap-2">
-                  <button
-                    type="button"
-                    onClick={() => openCopyScheduleModal("to_future")}
-                    className="px-2.5 py-1 rounded-md border border-[#D97706]/40 bg-card text-[#D97706] text-xs font-medium hover:bg-[#D97706]/10 transition-colors flex items-center gap-1.5"
-                  >
-                    <Copy size={11} />
-                    Copiar para Dia Futuro
-                  </button>
                   {onChangeDayOffset && (
                     <button
                       type="button"
@@ -3117,7 +3400,8 @@ function paintSlot(aid: EntityId, slot: number) {
                       {ruleEvaluations.map((rule) => {
                         const isRuleSelected = highlightedRuleId === rule.id;
                         const matchesPaintActivity =
-                          paintType !== "off" && rule.state === paintType;
+                          paintType !== "off" &&
+                          (highlightedRuleId ? isRuleSelected : rule.state === paintType);
                         const isDimmedBySpotlight =
                           isSpotlightActive && !matchesPaintActivity;
 
@@ -3153,8 +3437,13 @@ function paintSlot(aid: EntityId, slot: number) {
                               <div className="flex items-center gap-1.5 min-w-0 flex-1">
                                 <span
                                   className={`w-2.5 h-2.5 rounded-full flex-shrink-0 ${
-                                    BLOCK_STYLES[rule.state].bg
+                                    rule.color ? "" : BLOCK_STYLES[rule.state].bg
                                   }`}
+                                  style={
+                                    rule.color
+                                      ? { backgroundColor: rule.color }
+                                      : undefined
+                                  }
                                 />
                                 <span className="text-xs font-semibold text-foreground truncate">
                                   {rule.title}
@@ -3324,8 +3613,15 @@ function paintSlot(aid: EntityId, slot: number) {
                       <div className="flex items-center gap-2 px-2.5 py-1.5 rounded-lg bg-primary/10 border border-primary/30 text-xs font-semibold text-primary shadow-2xs">
                         <span
                           className={`w-2.5 h-2.5 rounded-full ${
-                            BLOCK_STYLES[selectedRuleEval.state]?.bg || "bg-primary"
+                            selectedRuleEval.color
+                              ? ""
+                              : BLOCK_STYLES[selectedRuleEval.state]?.bg || "bg-primary"
                           }`}
+                          style={
+                            selectedRuleEval.color
+                              ? { backgroundColor: selectedRuleEval.color }
+                              : undefined
+                          }
                         />
                         <span className="truncate max-w-[200px] sm:max-w-[280px]">
                           Pintar: {selectedRuleEval.title}
@@ -3414,6 +3710,21 @@ function paintSlot(aid: EntityId, slot: number) {
                     >
                       <Eraser size={12} />
                       <span>Limpar Bloco</span>
+                    </button>
+
+                    {/* Botão Desfazer (Ctrl + Z) */}
+                    <button
+                      type="button"
+                      onClick={undoLastDayEdit}
+                      disabled={!undoStackByDay[dayOffset]?.length}
+                      className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium border border-border bg-background text-muted-foreground hover:text-foreground hover:bg-muted transition-all cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
+                      title="Desfazer última ação na grelha (Ctrl + Z)"
+                    >
+                      <RotateCcw size={12} />
+                      <span>Desfazer</span>
+                      <kbd className="ml-0.5 text-[9px] font-mono px-1 py-0.2 rounded bg-muted border border-border/80 text-muted-foreground">
+                        Ctrl+Z
+                      </kbd>
                     </button>
 
                     {/* Botão Destacar Atividade (imediatamente à beira das ferramentas) */}
@@ -3677,8 +3988,9 @@ function paintSlot(aid: EntityId, slot: number) {
                                   b.count
                                 );
 
-                                const isMatchesSpotlight =
-                                  b.state === paintType;
+                                const isMatchesSpotlight = highlightedRule
+                                  ? isSlotMatchingRule(b.state, b.meta, highlightedRule)
+                                  : b.state === paintType;
                                 const spotlightClass = isSpotlightActive
                                   ? isMatchesSpotlight
                                     ? "opacity-85 ring-1 ring-destructive"
@@ -3824,179 +4136,10 @@ function paintSlot(aid: EntityId, slot: number) {
       </Card>
 
       {/* ===================================================================== */}
-      {/* MODAL 1: COPIAR HORÁRIO ENTRE DIAS (COM DATEPICKER & DIAS FECHADOS)   */}
-      {/* ===================================================================== */}
-      <Dialog open={showCopyModal} onOpenChange={setShowCopyModal}>
-        <DialogContent className="w-full max-w-lg p-0 overflow-visible rounded-xl border border-border bg-card shadow-2xl">
-          <DialogHeader className="px-5 py-4 border-b border-border bg-muted/10">
-            <DialogTitle className="text-sm font-semibold text-foreground flex items-center gap-2">
-              <Copy size={15} className="text-primary" />
-              Copiar Horário entre Dias
-            </DialogTitle>
-            <p className="text-xs text-muted-foreground mt-0.5">
-              Os dias em que a escola está encerrada (horário fixo, futuras
-              versões em vigor, feriados ou exceções) estão desativados no
-              calendário.
-            </p>
-          </DialogHeader>
-
-          <div className="p-5 space-y-4">
-            {/* Mode Switcher */}
-            {!isPastDay && (
-              <div className="grid grid-cols-2 gap-1.5 p-1 rounded-lg bg-muted/40 border border-border">
-                <button
-                  type="button"
-                  onClick={() => {
-                    setCopyDirection("to_future");
-                    setCopyPickerIsoDate(findNextOpenFutureIso(dayInfo.isoDate));
-                  }}
-                  className={`px-2.5 py-1.5 rounded-md text-xs font-medium transition-colors ${
-                    copyDirection === "to_future"
-                      ? "bg-card text-foreground shadow-xs font-semibold"
-                      : "text-muted-foreground hover:text-foreground"
-                  }`}
-                >
-                  Copiar deste dia para outro
-                </button>
-                <button
-                  type="button"
-                  onClick={() => {
-                    setCopyDirection("from_other");
-                    setCopyPickerIsoDate(findPreviousOpenIso(dayInfo.isoDate));
-                  }}
-                  className={`px-2.5 py-1.5 rounded-md text-xs font-medium transition-colors ${
-                    copyDirection === "from_other"
-                      ? "bg-card text-foreground shadow-xs font-semibold"
-                      : "text-muted-foreground hover:text-foreground"
-                  }`}
-                >
-                  Trazer de outro dia para aqui
-                </button>
-              </div>
-            )}
-
-            {/* Visual Origin -> Target summary */}
-            <div className="flex items-center justify-between gap-2 p-3 rounded-lg bg-muted/20 border border-border text-xs">
-              <div className="min-w-0 flex-1">
-                <span className="text-[10px] uppercase tracking-wider text-muted-foreground block font-semibold">
-                  Origem
-                </span>
-                <span className="font-mono font-semibold text-foreground truncate block mt-0.5">
-                  {copyDirection === "to_future"
-                    ? `${dayInfo.dayShort}, ${dayInfo.dateStr}`
-                    : copyPickerDateInfo
-                    ? `${copyPickerDateInfo.dayShort}, ${copyPickerDateInfo.dateStr}`
-                    : "Selecionar..."}
-                </span>
-              </div>
-              <ArrowRight size={15} className="text-primary flex-shrink-0" />
-              <div className="min-w-0 flex-1 text-right">
-                <span className="text-[10px] uppercase tracking-wider text-muted-foreground block font-semibold">
-                  Destino
-                </span>
-                <span className="font-mono font-semibold text-primary truncate block mt-0.5">
-                  {copyDirection === "to_future"
-                    ? copyPickerDateInfo
-                      ? `${copyPickerDateInfo.dayShort}, ${copyPickerDateInfo.dateStr}`
-                      : "Selecionar..."
-                    : `${dayInfo.dayShort}, ${dayInfo.dateStr}`}
-                </span>
-              </div>
-            </div>
-
-            {/* DatePicker with closed school days disabled */}
-            <div>
-              <label className="text-xs font-medium text-muted-foreground block mb-1.5">
-                {copyDirection === "to_future"
-                  ? "Escolher dia de destino (futuro) no calendário *"
-                  : "Escolher dia de origem (passado ou futuro) no calendário *"}
-              </label>
-              <DatePicker
-                value={copyPickerIsoDate}
-                onChange={(iso) => setCopyPickerIsoDate(iso)}
-                allowClear={false}
-                minDate={copyDirection === "to_future" ? todayIso : undefined}
-                isDateDisabled={(iso) => {
-                  if (iso === dayInfo.isoDate) return true;
-                  if (copyDirection === "to_future" && iso < todayIso) {
-                    return true;
-                  }
-                  const st = getStatusForIsoDate(iso);
-                  return !st.isOpen;
-                }}
-                getDayTooltip={(iso) => {
-                  if (iso === dayInfo.isoDate) {
-                    return "Este é o próprio dia selecionado";
-                  }
-                  if (copyDirection === "to_future" && iso < todayIso) {
-                    return "Não é possível copiar um horário para um dia passado";
-                  }
-                  const st = getStatusForIsoDate(iso);
-                  if (!st.isOpen) {
-                    return st.title || "Estabelecimento Encerrado";
-                  }
-                  return st.openingTime && st.closingTime
-                    ? `Escola aberta (${st.openingTime.slice(
-                        0,
-                        5
-                      )}–${st.closingTime.slice(0, 5)})`
-                    : "Escola aberta";
-                }}
-              />
-              {copyPickerStatus?.isOpen &&
-                copyPickerStatus.openingTime &&
-                copyPickerStatus.closingTime && (
-                  <p className="text-[11px] text-muted-foreground font-mono mt-1.5">
-                    Horário de funcionamento nesse dia:{" "}
-                    <span className="text-foreground font-semibold">
-                      {copyPickerStatus.openingTime.slice(0, 5)} –{" "}
-                      {copyPickerStatus.closingTime.slice(0, 5)}
-                    </span>
-                    {copyPickerStatus.scheduleSourceLabel
-                      ? ` (${copyPickerStatus.scheduleSourceLabel})`
-                      : ""}
-                  </p>
-                )}
-            </div>
-
-            <div className="rounded-lg border border-primary/20 bg-primary/5 p-3 text-xs text-muted-foreground leading-relaxed">
-              Os assistentes com <strong>falta registada</strong> no dia de
-              destino continuarão desativados (<em>disabled</em>) no fim da
-              lista, mas mostrarão as tarefas que tinham atribuídas na escala
-              copiada para facilitar a redistribuição.
-            </div>
-          </div>
-
-          <DialogFooter className="px-6 py-4 border-t border-border bg-card flex items-center justify-end gap-2.5">
-            <Button
-              type="button"
-              variant="outline"
-              size="sm"
-              onClick={() => setShowCopyModal(false)}
-              className="cursor-pointer text-xs"
-            >
-              Cancelar
-            </Button>
-            <Button
-              type="button"
-              size="sm"
-              disabled={!copyPickerIsoDate || !copyPickerStatus?.isOpen}
-              onClick={handleConfirmCopySchedule}
-              className="cursor-pointer text-xs"
-            >
-              {copyDirection === "to_future"
-                ? "Copiar para Dia Selecionado"
-                : "Copiar para Este Dia"}
-            </Button>
-          </DialogFooter>
-        </DialogContent>
-      </Dialog>
-
-      {/* ===================================================================== */}
       {/* MODAL 2: VALIDAÇÃO E CONFIRMAÇÃO AO CONCLUIR EDIÇÃO                   */}
       {/* ===================================================================== */}
       <Dialog open={showFinishModal} onOpenChange={setShowFinishModal}>
-        <DialogContent className="w-full max-w-2xl p-0 overflow-hidden rounded-xl border border-border bg-card shadow-2xl">
+        <DialogContent className="w-[calc(100%-2rem)] max-w-2xl sm:max-w-2xl p-0 gap-0 overflow-hidden rounded-xl border border-border bg-card shadow-2xl">
           <DialogHeader className="px-6 py-4 border-b border-border bg-muted/10">
             <DialogTitle className="text-sm font-semibold text-foreground flex items-center gap-2">
               <CheckCircle2 size={16} className="text-primary" />
@@ -4114,7 +4257,7 @@ function paintSlot(aid: EntityId, slot: number) {
             )}
           </div>
 
-          <DialogFooter className="px-6 py-4 border-t border-border bg-card flex items-center justify-between gap-3 w-full">
+          <DialogFooter className="px-6 py-4 border-t border-border bg-card flex flex-wrap items-center justify-between gap-3 w-full">
             <Button
               type="button"
               variant="outline"
@@ -4125,6 +4268,7 @@ function paintSlot(aid: EntityId, slot: number) {
                 setCopiedFromByDay({});
                 setConflictsByDay({});
                 baselineMatricesRef.current = {};
+    setUndoStackByDay({});
                 setShowFinishModal(false);
                 setEditMode(false);
               }}
@@ -4202,6 +4346,7 @@ function paintSlot(aid: EntityId, slot: number) {
                 setCopiedFromByDay({});
                 setConflictsByDay({});
                 baselineMatricesRef.current = {};
+    setUndoStackByDay({});
                 setShowDiscardConfirmModal(false);
                 setEditMode(false);
                 setIsPainting(false);

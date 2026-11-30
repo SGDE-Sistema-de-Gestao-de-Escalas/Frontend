@@ -1,8 +1,11 @@
 import { useEffect, useMemo, useState } from "react";
+import { useNavigate } from "react-router-dom";
 import {
   ArrowRight,
   ArrowRightLeft,
   Building2,
+  Calendar,
+  CalendarDays,
   CalendarOff,
   ChevronLeft,
   ChevronRight,
@@ -20,15 +23,19 @@ import {
   VIEW_END,
 } from "../dashboard/blockStyles";
 import { Badge } from "../ui/badge";
+import { Card } from "../ui/card";
 import {
   Tooltip,
   TooltipContent,
   TooltipTrigger,
 } from "../ui/tooltip";
 import { Button } from "../ui/button";
+import DatePicker from "../common/DatePicker";
+import DateRangePicker, { type DateRange } from "../common/DateRangePicker";
 import { useAuth } from "../../context/AuthContext";
 import { useSchedulesList } from "../../hooks/api/useSchedules";
 import { useAbsencesList } from "../../hooks/api/useAbsences";
+import type { BackendAbsenceResource } from "../../api/services/absences.service";
 import {
   useOperatingCalendar,
   useOperatingExceptions,
@@ -40,6 +47,9 @@ import { useAllAssistantExceptions } from "../../hooks/api/useAssistantException
 import {
   buildDayMatrixFromApi,
   getDateInfo,
+  getIsoDateFromOffset,
+  getMondayOffsetFromDayOffset,
+  getOffsetFromIsoDate,
   getRealMonthsRange,
   getSchedulePublishStatusForDate,
   resolveAssistantShiftBounds,
@@ -85,6 +95,67 @@ export function getBlockDisplayColor(block: {
     default:
       return "transparent";
   }
+}
+
+/**
+ * Encontra a ausência registada para o assistente numa determinada data (ISO YYYY-MM-DD).
+ * Quando targetAssistantId não é fornecido (vista do próprio assistente), a API já devolve
+ * apenas as ausências do utilizador autenticado.
+ */
+function findAbsenceOnDate(
+  absences: BackendAbsenceResource[] | undefined,
+  isoDate: string,
+  targetAssistantId?: EntityId
+): {
+  absence: BackendAbsenceResource;
+  reason: string;
+  isFullDay: boolean;
+  statusLabel: string;
+  statusVariant: "pending" | "justified" | "unjustified";
+} | null {
+  if (!absences || absences.length === 0) return null;
+
+  const matching = absences.find((abs) => {
+    if (
+      targetAssistantId !== undefined &&
+      targetAssistantId !== "staff" &&
+      String(abs.assistant_id) !== String(targetAssistantId)
+    ) {
+      return false;
+    }
+    const from = (abs.valid_from || abs.start_date || "").slice(0, 10);
+    const until = (abs.valid_until || abs.end_date || from).slice(0, 10);
+    return Boolean(from) && from <= isoDate && isoDate <= until;
+  });
+
+  if (!matching) return null;
+
+  const reason =
+    matching.absence_type?.name ||
+    matching.absence_type_name ||
+    "Ausência Registada";
+
+  const hasTimeBounds = Boolean(matching.start_time || matching.end_time);
+  const isFullDay = !hasTimeBounds;
+
+  const st = String(matching.status || "pending").toLowerCase();
+  let statusVariant: "pending" | "justified" | "unjustified" = "pending";
+  let statusLabel = "Pendente de Justificação";
+  if (st === "justified" || st === "justificada") {
+    statusVariant = "justified";
+    statusLabel = "Justificada";
+  } else if (st === "unjustified" || st === "injustificada") {
+    statusVariant = "unjustified";
+    statusLabel = "Injustificada";
+  }
+
+  return {
+    absence: matching,
+    reason,
+    isFullDay,
+    statusLabel,
+    statusVariant,
+  };
 }
 
 /**
@@ -277,14 +348,28 @@ export function StaffDayView({
   targetAssistantName?: string;
   targetSchoolId?: EntityId;
 }) {
+  const navigate = useNavigate();
   const info = getDateInfo(dayOffset);
-  const { slots, blocks, shiftBounds, dayStatus, schedules, isLoading } =
+  const { slots, blocks, shiftBounds, dayStatus, schedules, absencesRes, isLoading } =
     useStaffScheduleData(dayOffset, targetAssistantId, targetAssistantName, targetSchoolId);
 
   const activeBlocks = blocks.filter((b) => b.state !== "off");
 
   // 1. Verificar se a escola está encerrada (Fim de semana, feriado, férias, tolerância)
   const isSchoolClosed = !dayStatus.isOpen;
+
+  // 1.5. Verificar se existe ausência registada para este dia
+  const dayAbsence = findAbsenceOnDate(
+    absencesRes?.data,
+    info.isoDate,
+    targetAssistantId
+  );
+  const hasActiveWorkBlocks = activeBlocks.some(
+    (b) => b.state !== "absent" && b.state !== "lunch"
+  );
+  const isFullDayAbsence = Boolean(
+    dayAbsence && (dayAbsence.isFullDay || !hasActiveWorkBlocks)
+  );
 
   // 2. Verificar se o horário já foi gerado e publicado para esta data
   const publishInfo = getSchedulePublishStatusForDate(info.isoDate, schedules);
@@ -366,6 +451,66 @@ export function StaffDayView({
           <p className="text-sm text-muted-foreground mt-3 leading-relaxed">
             {detail}
           </p>
+        </div>
+      </div>
+    );
+  }
+
+  // CASO A2: O assistente tem uma ausência/falta de dia inteiro registada para esta data
+  if (!isSchoolClosed && isFullDayAbsence && dayAbsence) {
+    const badgeClasses =
+      dayAbsence.statusVariant === "justified"
+        ? "border-emerald-500/30 text-emerald-700 dark:text-emerald-400 bg-emerald-500/10"
+        : dayAbsence.statusVariant === "unjustified"
+        ? "border-destructive/30 text-destructive bg-destructive/10"
+        : "border-amber-500/30 text-amber-700 dark:text-amber-400 bg-amber-500/10";
+
+    const periodNote =
+      !dayAbsence.isFullDay &&
+      (dayAbsence.absence.start_time || dayAbsence.absence.end_time)
+        ? ` (${dayAbsence.absence.start_time?.slice(0, 5) || ""}–${
+            dayAbsence.absence.end_time?.slice(0, 5) || ""
+          })`
+        : "";
+
+    return (
+      <div className="pt-2 pb-12">
+        <div className="bg-card border border-destructive/25 rounded-2xl p-6 sm:p-8 text-center max-w-lg mx-auto shadow-xs my-6 flex flex-col items-center">
+          <div className="inline-flex items-center justify-center w-12 h-12 rounded-2xl mb-3 bg-destructive/10 text-destructive border border-destructive/20">
+            <CalendarOff size={22} className="text-destructive" />
+          </div>
+          <Badge
+            variant="outline"
+            className={`mb-2 text-[11px] py-0.5 px-2.5 font-semibold ${badgeClasses}`}
+          >
+            Ausência · {dayAbsence.statusLabel}
+          </Badge>
+          <h3 className="text-lg font-semibold text-foreground">
+            {dayAbsence.reason}
+          </h3>
+          <p className="text-xs font-mono text-muted-foreground mt-0.5">
+            {info.dayName}, {info.dateStr}
+            {periodNote}
+          </p>
+          <p className="text-sm text-muted-foreground mt-3 leading-relaxed max-w-md">
+            Tem uma ausência registada para este dia, pelo que não tem tarefas
+            agendadas na escala.
+            {dayAbsence.statusVariant === "pending" &&
+              !dayAbsence.absence.has_document &&
+              " Pode consultar os detalhes ou submeter o documento comprovativo na secção de Ausências."}
+          </p>
+          {!targetAssistantId && (
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              className="mt-4 gap-1.5 border-destructive/30 text-destructive hover:bg-destructive/10"
+              onClick={() => navigate("/staff/absences")}
+            >
+              <span>Ver em Ausências</span>
+              <ArrowRight size={14} />
+            </Button>
+          )}
         </div>
       </div>
     );
@@ -815,7 +960,13 @@ export function StaffWeekView({
           (s) => s !== "off" && s !== "lunch" && s !== "absent"
         ).length;
         const hasWork = activeSlots > 0;
-        const hasAbsent = slots.some((s) => s === "absent");
+        const weekDayAbsence = !isClosed
+          ? findAbsenceOnDate(absencesRes?.data, info.isoDate, targetAssistantId)
+          : null;
+        const hasAbsent = slots.some((s) => s === "absent") || Boolean(weekDayAbsence);
+        const isFullDayAbsent = Boolean(
+          weekDayAbsence && (weekDayAbsence.isFullDay || !hasWork)
+        );
 
         const entryBlock = activeBlocks.find((b) => b.state !== "absent");
         const lastBlock = [...activeBlocks]
@@ -943,6 +1094,10 @@ export function StaffWeekView({
                   <span className="text-[11px] font-medium text-muted-foreground bg-muted/60 px-2 py-0.5 rounded-md flex items-center gap-1">
                     <Loader2 size={11} className="animate-spin text-primary" />
                     <span>A verificar...</span>
+                  </span>
+                ) : isFullDayAbsent && weekDayAbsence ? (
+                  <span className="text-[11px] font-medium text-destructive bg-destructive/10 px-2 py-0.5 rounded-md border border-destructive/20">
+                    {weekDayAbsence.reason}
                   </span>
                 ) : !pubInfo.hasSchedule ? (
                   <span className="text-[11px] font-medium text-muted-foreground bg-muted/60 px-2 py-0.5 rounded-md border border-border">
@@ -1117,13 +1272,19 @@ export function StaffMonthView({
   const effectiveInitials = targetAssistantName
     ? targetAssistantName.split(" ").map((w) => w[0]).slice(0, 2).join("").toUpperCase()
     : user.initials || "AO";
-  const monthsList = useMemo(() => getRealMonthsRange(1, 2), []);
+  const monthsList = useMemo(() => getRealMonthsRange(3, 6), []);
   const clampedIdx = Math.max(0, Math.min(monthOffset, monthsList.length - 1));
   const month = monthsList[clampedIdx];
 
-  const [selectedDayOffset, setSelectedDayOffset] = useState<number | null>(
-    null
-  );
+  const [selectedDayOffset, setSelectedDayOffset] = useState<number | null>(() => {
+    // Inicializar com o dia de hoje se estiver no mês atual
+    const today = new Date();
+    const currentMonthIso = `${today.getFullYear()}-${String(today.getMonth() + 1).padStart(2, "0")}`;
+    if (month.startIso.startsWith(currentMonthIso)) {
+      return 0;
+    }
+    return month.firstOffset;
+  });
 
   const { data: schedules = [] } = useSchedulesList({
     start_date: month.startIso,
@@ -1170,16 +1331,15 @@ export function StaffMonthView({
     return map;
   }, [allAssistantExceptions]);
 
-  // Calcular métricas mensais do assistente
-  const monthMetrics = useMemo(() => {
-    let totalWorkSlots = 0;
-    let workDaysCount = 0;
-    let absenceDaysCount = 0;
-    let restDaysCount = 0;
-
-    for (let i = 0; i < month.days; i++) {
+  // Pré-computar todos os dias do mês para renderização rápida e consistente
+  const monthDaysData = useMemo(() => {
+    return Array.from({ length: month.days }, (_, i) => {
+      const dayNum = i + 1;
       const offset = month.firstOffset + i;
+      const isToday = offset === 0;
+      const isSelected = selectedDayOffset === offset;
       const info = getDateInfo(offset);
+
       const dayStatus = resolveSchoolDayStatusByIsoDate(info.isoDate, {
         calendarDays,
         holidays,
@@ -1187,8 +1347,9 @@ export function StaffMonthView({
         operatingRules,
       });
       const isClosed = !dayStatus.isOpen;
+      const pubInfo = getSchedulePublishStatusForDate(info.isoDate, schedules);
 
-      const { matrix } = buildDayMatrixFromApi({
+      const { matrix, slotMetaByAssistant } = buildDayMatrixFromApi({
         isoDate: info.isoDate,
         isOpen: !isClosed,
         assistants: [
@@ -1205,99 +1366,65 @@ export function StaffMonthView({
       });
 
       const slots = matrix[targetId] || Array(96).fill("off");
-      const activeWork = slots.filter(
+      const meta = slotMetaByAssistant?.[targetId] || {};
+      const blocks = slotsToBlocks(slots, meta);
+      const activeBlocks = blocks.filter((b) => b.state !== "off");
+
+      const entryBlock = activeBlocks.find((b) => b.state !== "absent");
+      const lastBlock = [...activeBlocks]
+        .reverse()
+        .find((b) => b.state !== "absent");
+      const activeSlots = slots.filter(
         (s) => s !== "off" && s !== "lunch" && s !== "absent"
       ).length;
-      const hasAbsent = slots.some((s) => s === "absent");
 
-      if (hasAbsent) absenceDaysCount++;
-      if (activeWork > 0) {
-        workDaysCount++;
-        totalWorkSlots += activeWork;
-      } else if (!hasAbsent) {
-        restDaysCount++;
-      }
-    }
+      const hasWork = !isClosed && activeSlots > 0;
+      const monthDayAbsence = !isClosed
+        ? findAbsenceOnDate(absencesRes?.data, info.isoDate, targetAssistantId)
+        : null;
+      const hasAbsent =
+        !isClosed && (slots.some((s) => s === "absent") || Boolean(monthDayAbsence));
 
-    return {
-      totalHours: formatDurationSlots(totalWorkSlots),
-      workDays: workDaysCount,
-      absenceDays: absenceDaysCount,
-      restDays: restDaysCount,
-    };
+      // Transferência temporária
+      const daySchedule = schedules.find((sc) => {
+        if (sc.entries && sc.entries.length > 0) {
+          return sc.entries.some((entry) => entry.date?.slice(0, 10) === info.isoDate);
+        }
+        const ws = (sc.week_start || "").slice(0, 10);
+        const we = (sc.week_end || "").slice(0, 10);
+        return Boolean(ws && we && ws <= info.isoDate && info.isoDate <= we);
+      });
+      const isTransfer = Boolean(
+        daySchedule?.is_temporary_transfer ||
+        (daySchedule?.school_id && effectiveSchoolId && String(daySchedule.school_id) !== String(effectiveSchoolId))
+      );
+
+      return {
+        dayNum,
+        offset,
+        isToday,
+        isSelected,
+        info,
+        isClosed,
+        dayStatus,
+        pubInfo,
+        slots,
+        blocks: activeBlocks,
+        hasWork,
+        hasAbsent,
+        dayAbsence: monthDayAbsence,
+        isTransfer,
+        schoolName: daySchedule?.school_name,
+        entryTime: entryBlock ? TIME_SLOTS[entryBlock.start] : null,
+        exitTime: lastBlock
+          ? TIME_SLOTS[lastBlock.start + lastBlock.count] || "24:00"
+          : null,
+        workload: activeSlots > 0 ? formatDurationSlots(activeSlots) : null,
+        activeSlots,
+      };
+    });
   }, [
     month,
-    targetId,
-    user,
-    schedules,
-    absencesRes,
-    profilesByAssistant,
-    exceptionsByAssistant,
-    calendarDays,
-    holidays,
-    operatingExceptions,
-    operatingRules,
-  ]);
-
-  // Detalhes do dia selecionado para o preview abaixo do calendário
-  const previewData = useMemo(() => {
-    if (selectedDayOffset === null) return null;
-    const info = getDateInfo(selectedDayOffset);
-    const dayStatus = resolveSchoolDayStatusByIsoDate(info.isoDate, {
-      calendarDays,
-      holidays,
-      operatingExceptions,
-      operatingRules,
-    });
-    const isClosed = !dayStatus.isOpen;
-
-    const { matrix, slotMetaByAssistant } = buildDayMatrixFromApi({
-      isoDate: info.isoDate,
-      isOpen: !isClosed,
-      assistants: [
-        {
-          id: targetId,
-          name: user.name || "Assistente",
-          initials: user.initials || "AO",
-        },
-      ],
-      schedules,
-      absences: absencesRes?.data || [],
-      profilesByAssistant,
-      exceptionsByAssistant,
-    });
-
-    const slots = matrix[targetId] || Array(96).fill("off");
-    const meta = slotMetaByAssistant?.[targetId] || {};
-    const blocks = slotsToBlocks(slots, meta);
-    const activeBlocks = blocks.filter((b) => b.state !== "off");
-
-    const entryBlock = activeBlocks.find((b) => b.state !== "absent");
-    const lastBlock = [...activeBlocks]
-      .reverse()
-      .find((b) => b.state !== "absent");
-    const activeSlots = slots.filter(
-      (s) => s !== "off" && s !== "lunch" && s !== "absent"
-    ).length;
-
-    const pubInfo = getSchedulePublishStatusForDate(info.isoDate, schedules);
-
-    return {
-      info,
-      blocks: activeBlocks,
-      isClosed,
-      dayStatus,
-      closedLabel: dayStatus.closedLabel,
-      pubInfo,
-      entryTime: entryBlock ? TIME_SLOTS[entryBlock.start] : null,
-      exitTime: lastBlock
-        ? TIME_SLOTS[lastBlock.start + lastBlock.count] || "24:00"
-        : null,
-      workload:
-        activeSlots > 0 ? formatDurationSlots(activeSlots) : null,
-      hasAbsent: slots.some((s) => s === "absent"),
-    };
-  }, [
     selectedDayOffset,
     targetId,
     user,
@@ -1309,7 +1436,160 @@ export function StaffMonthView({
     holidays,
     operatingExceptions,
     operatingRules,
+    effectiveSchoolId,
   ]);
+
+  // Calcular métricas mensais do assistente
+  const monthMetrics = useMemo(() => {
+    let totalWorkSlots = 0;
+    let workDaysCount = 0;
+    let absenceDaysCount = 0;
+    let restDaysCount = 0;
+
+    monthDaysData.forEach((d) => {
+      if (d.hasAbsent) absenceDaysCount++;
+      if (d.hasWork) {
+        workDaysCount++;
+        totalWorkSlots += d.activeSlots;
+      } else if (!d.hasAbsent && d.pubInfo.isPublished && !d.isClosed) {
+        restDaysCount++;
+      }
+    });
+
+    return {
+      totalHours: formatDurationSlots(totalWorkSlots),
+      workDays: workDaysCount,
+      absenceDays: absenceDaysCount,
+      restDays: restDaysCount,
+    };
+  }, [monthDaysData]);
+
+  // Detalhes do dia selecionado para o preview abaixo do calendário
+  const selectedDayData = useMemo(() => {
+    if (selectedDayOffset === null) return null;
+    return monthDaysData.find((d) => d.offset === selectedDayOffset) || null;
+  }, [selectedDayOffset, monthDaysData]);
+
+  // Renderizador do bloco de detalhes de um dia (reutilizado na Opção 1, 2 e 3)
+  const renderDayDetailCard = (dayItem: NonNullable<typeof selectedDayData>) => (
+    <Card className="p-4 border-border shadow-xs space-y-3 bg-card">
+      <div className="flex items-center justify-between">
+        <div>
+          <p className="text-xs font-semibold text-muted-foreground uppercase tracking-wider">
+            {dayItem.info.dayName}
+          </p>
+          <h4 className="text-base font-semibold text-foreground">
+            {dayItem.info.dateStr}
+          </h4>
+        </div>
+
+        <Button
+          type="button"
+          variant="outline"
+          size="sm"
+          onClick={() => onSelectDay(dayItem.info.offset)}
+          className="text-xs gap-1.5"
+        >
+          <span>Ver Linha de 15 min</span>
+          <ArrowRight size={13} />
+        </Button>
+      </div>
+
+      {dayItem.isTransfer && (
+        <div className="flex items-center gap-2 px-3 py-1.5 rounded-lg bg-amber-500/10 border border-amber-500/25 text-amber-900 dark:text-amber-200 text-xs font-medium">
+          <ArrowRightLeft size={14} className="shrink-0 text-amber-600 dark:text-amber-400" />
+          <span>
+            Colocação em <strong>{dayItem.schoolName}</strong> (Transferência Temporária)
+          </span>
+        </div>
+      )}
+
+      {dayItem.isClosed ? (
+        <div className="py-2 flex items-center gap-2">
+          <span
+            className={`w-2 h-2 rounded-full flex-shrink-0 ${
+              dayItem.dayStatus?.reasonType === "exception"
+                ? "bg-destructive"
+                : dayItem.dayStatus?.reasonType === "holiday"
+                ? "bg-[#D97706]"
+                : "bg-muted-foreground/60"
+            }`}
+          />
+          <p className="text-xs font-medium text-foreground">
+            {dayItem.dayStatus?.title || "Estabelecimento encerrado."}
+          </p>
+        </div>
+      ) : dayItem.hasAbsent && !dayItem.hasWork ? (
+        <div className="flex items-center gap-2 py-1">
+          <span className="inline-block w-2 h-2 rounded-full flex-shrink-0 bg-destructive" />
+          <p className="text-xs text-destructive font-medium">
+            Ausência registada: {dayItem.dayAbsence?.reason || "Falta / Ausência"}
+            {dayItem.dayAbsence?.statusLabel ? ` (${dayItem.dayAbsence.statusLabel})` : ""}.
+          </p>
+        </div>
+      ) : !dayItem.pubInfo.isPublished ? (
+        <div className="flex items-center gap-2 py-1">
+          <span
+            className={`inline-block w-2 h-2 rounded-full flex-shrink-0 ${
+              !dayItem.pubInfo.hasSchedule ? "bg-muted-foreground/60" : "bg-amber-500"
+            }`}
+          />
+          <p className="text-xs text-muted-foreground font-medium">
+            {!dayItem.pubInfo.hasSchedule
+              ? "A escala para este dia ainda não foi gerada pela direção escolar."
+              : "A escala para este dia está em preparação e ainda não foi publicada."}
+          </p>
+        </div>
+      ) : dayItem.blocks.length > 0 ? (
+        <div>
+          {dayItem.entryTime && (
+            <div className="flex items-center gap-2 mb-2 text-xs font-mono text-muted-foreground">
+              <span>
+                Horário: {dayItem.entryTime} – {dayItem.exitTime}
+              </span>
+              <span>·</span>
+              <span>Carga: {dayItem.workload}</span>
+            </div>
+          )}
+
+          <div className="flex flex-wrap gap-1.5">
+            {dayItem.blocks.map((b, bi) => {
+              const color = getBlockDisplayColor(b);
+              const name =
+                b.activityName ||
+                BLOCK_STYLES[b.state]?.label ||
+                "Atividade";
+              const timeRange = `${TIME_SLOTS[b.start]} - ${
+                TIME_SLOTS[b.start + b.count] || "24:00"
+              }`;
+
+              return (
+                <div
+                  key={bi}
+                  title={timeRange}
+                  className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md bg-muted/40 border border-border/40 text-xs text-foreground"
+                >
+                  <span
+                    className="w-2 h-2 rounded-full flex-shrink-0"
+                    style={{ backgroundColor: color }}
+                  />
+                  <span className="font-medium">{name}</span>
+                  <span className="font-mono text-[11px] text-muted-foreground">
+                    ({TIME_SLOTS[b.start]} -{" "}
+                    {TIME_SLOTS[b.start + b.count] || "24:00"})
+                  </span>
+                </div>
+              );
+            })}
+          </div>
+        </div>
+      ) : (
+        <p className="text-xs text-muted-foreground py-1">
+          Dia de descanso - Sem tarefas agendadas para este dia.
+        </p>
+      )}
+    </Card>
+  );
 
   return (
     <div className="pt-2 pb-6 space-y-4">
@@ -1321,152 +1601,112 @@ export function StaffMonthView({
           { label: "Dias de Descanso", value: `${monthMetrics.restDays} dias` },
           { label: "Ausências", value: `${monthMetrics.absenceDays} dias` },
         ].map((kpi) => (
-          <div
+          <Card
             key={kpi.label}
-            className="bg-card border border-border rounded-xl p-3 text-center shadow-xs"
+            className="p-3 text-center shadow-xs border-border bg-card"
           >
             <p className="text-[11px] text-muted-foreground">{kpi.label}</p>
             <p className="text-base sm:text-lg font-mono font-semibold text-foreground mt-0.5">
               {kpi.value}
             </p>
-          </div>
+          </Card>
         ))}
       </div>
 
-      {/* Navegação de Mês */}
-      <div className="bg-card border border-border rounded-xl p-4 shadow-xs">
-        <div className="flex items-center justify-between mb-3">
-          <button
-            type="button"
-            onClick={() => onChangeMonth(-1)}
-            disabled={clampedIdx === 0}
-            className="p-1.5 rounded-lg border border-border hover:bg-muted disabled:opacity-30 transition-colors"
-          >
-            <ChevronLeft size={16} />
-          </button>
-          <span className="text-base font-semibold text-foreground capitalize">
-            {month.label}
-          </span>
-          <button
-            type="button"
-            onClick={() => onChangeMonth(1)}
-            disabled={clampedIdx >= monthsList.length - 1}
-            className="p-1.5 rounded-lg border border-border hover:bg-muted disabled:opacity-30 transition-colors"
-          >
-            <ChevronRight size={16} />
-          </button>
-        </div>
-
-        {/* DOW headers */}
-        <div className="grid grid-cols-7 mb-1.5">
+      {/* Grelha de Calendário Mensal */}
+      <Card className="overflow-hidden border-border bg-card shadow-xs">
+        {/* Cabeçalho DOW */}
+        <div className="grid grid-cols-7 border-b border-border bg-muted/30">
           {["Seg", "Ter", "Qua", "Qui", "Sex", "Sáb", "Dom"].map((d, i) => (
             <div
               key={i}
-              className="text-center text-[11px] font-semibold text-muted-foreground py-1"
+              className="text-center text-[11px] font-semibold text-muted-foreground py-2 border-r border-border/40 last:border-r-0"
             >
               {d}
             </div>
           ))}
         </div>
 
-        {/* Grelha de Dias */}
-        <div className="grid grid-cols-7 gap-1">
+        {/* Grelha de Células do Calendário */}
+        <div className="grid grid-cols-7">
           {Array.from({ length: month.firstDow }, (_, i) => (
-            <div key={`pre-${i}`} />
+            <div
+              key={`pre-${i}`}
+              className="min-h-[82px] border-r border-b border-border/30 bg-muted/10"
+            />
           ))}
-          {Array.from({ length: month.days }, (_, i) => {
-            const dayNum = i + 1;
-            const offset = month.firstOffset + i;
-            const isToday = offset === 0;
-            const isSelected = selectedDayOffset === offset;
-            const info = getDateInfo(offset);
+          {monthDaysData.map((d) => (
+            <button
+              key={d.dayNum}
+              type="button"
+              onClick={() => setSelectedDayOffset(d.offset)}
+              className={`min-h-[82px] p-1.5 text-left border-r border-b border-border/30 transition-colors flex flex-col justify-between cursor-pointer ${
+                d.isSelected
+                  ? "bg-accent/10 ring-2 ring-accent inset-0 z-1"
+                  : d.isToday
+                  ? "bg-accent/5 font-semibold"
+                  : "hover:bg-muted/40"
+              } ${d.isClosed ? "bg-muted/15" : ""}`}
+            >
+              <div className="flex items-center justify-between w-full">
+                <span
+                  className={`text-xs font-mono rounded-full w-5 h-5 flex items-center justify-center ${
+                    d.isToday
+                      ? "bg-accent text-accent-foreground font-bold"
+                      : "text-foreground"
+                  }`}
+                >
+                  {d.dayNum}
+                </span>
+                {d.isTransfer && (
+                  <span className="text-[9px] px-1 py-0.2 rounded bg-amber-500/20 text-amber-700 dark:text-amber-300 font-semibold">
+                    Outra Escola
+                  </span>
+                )}
+              </div>
 
-            const dayStatus = resolveSchoolDayStatusByIsoDate(info.isoDate, {
-              calendarDays,
-              holidays,
-              operatingExceptions,
-              operatingRules,
-            });
-            const isClosed = !dayStatus.isOpen;
-            const pubInfo = getSchedulePublishStatusForDate(info.isoDate, schedules);
-
-            const { matrix } = buildDayMatrixFromApi({
-              isoDate: info.isoDate,
-              isOpen: !isClosed,
-              assistants: [
-                {
-                  id: targetId,
-                  name: user.name || "Assistente",
-                  initials: user.initials || "AO",
-                },
-              ],
-              schedules,
-              absences: absencesRes?.data || [],
-              profilesByAssistant,
-              exceptionsByAssistant,
-            });
-            const slots = matrix[targetId] || Array(96).fill("off");
-            const hasWork =
-              !isClosed && slots.some((s) => s !== "off" && s !== "absent");
-            const hasAbsent = !isClosed && slots.some((s) => s === "absent");
-
-            return (
-              <button
-                key={dayNum}
-                type="button"
-                onClick={() => setSelectedDayOffset(offset)}
-                className={`min-h-[46px] rounded-lg p-1 flex flex-col items-center justify-between text-xs font-mono transition-all border
-                  ${
-                    isSelected
-                      ? "ring-2 ring-accent border-accent bg-accent/10"
-                      : isToday
-                      ? "border-accent/60 bg-accent/5 font-bold"
-                      : "border-transparent hover:bg-muted/50"
-                  }
-                  ${!isToday && hasAbsent ? "bg-destructive/10 text-destructive" : ""}
-                  ${
-                    !isToday && hasWork && !isSelected
-                      ? "text-foreground font-medium"
-                      : ""
-                  }
-                  ${
-                    !isToday && !hasWork && !hasAbsent
-                      ? isClosed
-                        ? "text-muted-foreground/40"
-                        : "text-muted-foreground/60"
-                      : ""
-                  }
-                `}
-              >
-                <span>{dayNum}</span>
-
-                {/* Indicadores Visuais no dia */}
-                <div className="flex items-center gap-0.5 mt-0.5">
-                  {hasWork && (
-                    <span className="w-1.5 h-1.5 rounded-full bg-accent" />
-                  )}
-                  {hasAbsent && (
-                    <span className="w-1.5 h-1.5 rounded-full bg-destructive" />
-                  )}
-                  {!isClosed && !pubInfo.isPublished && (
-                    <span className="w-1.5 h-1.5 rounded-full bg-amber-500/70" />
-                  )}
-                  {!hasWork && !hasAbsent && isClosed && (
-                    <span className="w-1.5 h-1.5 rounded-full bg-muted-foreground/30" />
-                  )}
-                </div>
-              </button>
-            );
-          })}
+              {/* Conteúdo Informativo da Célula */}
+              <div className="w-full mt-1 space-y-0.5">
+                {d.isClosed ? (
+                  <span className="block text-[10px] text-muted-foreground/60 truncate font-sans">
+                    {d.dayStatus.title || "Encerrado"}
+                  </span>
+                ) : d.hasAbsent ? (
+                  <span className="inline-flex items-center gap-1 w-full text-[10px] px-1.5 py-0.5 rounded bg-destructive/15 text-destructive font-medium truncate">
+                    <span className="w-1.5 h-1.5 rounded-full bg-destructive flex-shrink-0" />
+                    Ausência
+                  </span>
+                ) : !d.pubInfo.hasSchedule ? (
+                  <span className="inline-flex items-center text-[10px] text-muted-foreground bg-muted/60 px-1.5 py-0.5 rounded border border-border/50 font-sans truncate">
+                    Não gerada
+                  </span>
+                ) : !d.pubInfo.isPublished ? (
+                  <span className="inline-flex items-center text-[10px] text-amber-600 dark:text-amber-400 bg-amber-500/10 px-1.5 py-0.5 rounded border border-amber-500/20 font-sans truncate">
+                    Em preparação
+                  </span>
+                ) : d.hasWork ? (
+                  <div className="w-full text-[10px] px-1.5 py-0.5 rounded bg-accent/15 text-foreground font-mono font-medium truncate flex items-center justify-between">
+                    <span>{d.entryTime}</span>
+                    <span className="text-muted-foreground">·</span>
+                    <span>{d.exitTime}</span>
+                  </div>
+                ) : (
+                  <span className="block text-[10px] text-muted-foreground/50 truncate font-sans">
+                    Descanso
+                  </span>
+                )}
+              </div>
+            </button>
+          ))}
         </div>
 
         {/* Legenda */}
-        <div className="flex flex-wrap items-center gap-3 sm:gap-4 mt-4 pt-3 border-t border-border/60">
+        <div className="flex flex-wrap items-center gap-4 px-4 py-3 border-t border-border/60 bg-muted/10">
           {[
-            { color: "bg-accent", label: "Com Turno" },
-            { color: "bg-destructive", label: "Ausência" },
-            { color: "bg-amber-500/70", label: "Não Publicada" },
-            { color: "bg-muted-foreground/30", label: "Sem Serviço / Folga" },
+            { color: "bg-accent", label: "Com Turno Marcado" },
+            { color: "bg-destructive", label: "Ausência / Falta" },
+            { color: "bg-amber-500", label: "Colocação Noutra Escola" },
+            { color: "bg-muted-foreground/40", label: "Não Gerada / Encerrado" },
           ].map((l) => (
             <div key={l.label} className="flex items-center gap-1.5">
               <div className={`w-2.5 h-2.5 rounded-full ${l.color}`} />
@@ -1476,129 +1716,10 @@ export function StaffMonthView({
             </div>
           ))}
         </div>
-      </div>
+      </Card>
 
       {/* Painel de Preview do Dia Selecionado */}
-      {previewData && (
-        <div className="bg-card border border-border rounded-xl p-4 shadow-xs space-y-3">
-          <div className="flex items-center justify-between">
-            <div>
-              <p className="text-xs font-semibold text-muted-foreground uppercase tracking-wider">
-                {previewData.info.dayName}
-              </p>
-              <h4 className="text-base font-semibold text-foreground">
-                {previewData.info.dateStr}
-              </h4>
-            </div>
-
-            <Button
-              type="button"
-              variant="outline"
-              size="sm"
-              onClick={() => onSelectDay(previewData.info.offset)}
-              className="text-xs gap-1.5"
-            >
-              <span>Ver Dia Completo</span>
-              <ArrowRight size={13} />
-            </Button>
-          </div>
-
-          {(() => {
-            const previewDaySchedule = schedules.find((sc) => {
-              if (sc.entries && sc.entries.length > 0) {
-                return sc.entries.some((entry) => entry.date?.slice(0, 10) === previewData.info.isoDate);
-              }
-              const ws = (sc.week_start || "").slice(0, 10);
-              const we = (sc.week_end || "").slice(0, 10);
-              return Boolean(ws && we && ws <= previewData.info.isoDate && previewData.info.isoDate <= we);
-            });
-            const isPreviewTransfer = Boolean(
-              previewDaySchedule?.is_temporary_transfer ||
-              (previewDaySchedule?.school_id && effectiveSchoolId && String(previewDaySchedule.school_id) !== String(effectiveSchoolId))
-            );
-            if (!isPreviewTransfer) return null;
-            return (
-              <div className="flex items-center gap-2 px-3 py-1.5 rounded-lg bg-amber-500/10 border border-amber-500/25 text-amber-900 dark:text-amber-200 text-xs font-medium">
-                <ArrowRightLeft size={14} className="shrink-0 text-amber-600 dark:text-amber-400" />
-                <span>
-                  Colocação em <strong>{previewDaySchedule?.school_name}</strong> (Transferência Temporária)
-                </span>
-              </div>
-            );
-          })()}
-
-          {previewData.isClosed ? (
-            <div className="py-2 flex items-center gap-2">
-              <span
-                className={`w-2 h-2 rounded-full flex-shrink-0 ${
-                  previewData.dayStatus?.reasonType === "exception"
-                    ? "bg-destructive"
-                    : previewData.dayStatus?.reasonType === "holiday"
-                    ? "bg-[#D97706]"
-                    : "bg-muted-foreground/60"
-                }`}
-              />
-              <p className="text-xs font-medium text-foreground">
-                {previewData.dayStatus?.title || "Estabelecimento encerrado."}
-              </p>
-            </div>
-          ) : !previewData.pubInfo.isPublished ? (
-            <div className="flex items-center gap-2 py-1">
-              <span className="inline-block w-2 h-2 rounded-full bg-amber-500 flex-shrink-0" />
-              <p className="text-xs text-amber-600 font-medium">
-                A escala para este dia ainda não foi gerada ou publicada pela direção.
-              </p>
-            </div>
-          ) : previewData.blocks.length > 0 ? (
-            <div>
-              {previewData.entryTime && (
-                <div className="flex items-center gap-2 mb-2 text-xs font-mono text-muted-foreground">
-                  <span>
-                    Horário: {previewData.entryTime} – {previewData.exitTime}
-                  </span>
-                  <span>·</span>
-                  <span>Carga: {previewData.workload}</span>
-                </div>
-              )}
-
-              <div className="flex flex-wrap gap-1.5">
-                {previewData.blocks.map((b, bi) => {
-                  const color = getBlockDisplayColor(b);
-                  const name =
-                    b.activityName ||
-                    BLOCK_STYLES[b.state]?.label ||
-                    "Atividade";
-                  const timeRange = `${TIME_SLOTS[b.start]} - ${
-                    TIME_SLOTS[b.start + b.count] || "24:00"
-                  }`;
-
-                  return (
-                    <div
-                      key={bi}
-                      title={timeRange}
-                      className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md bg-muted/40 border border-border/40 text-xs text-foreground"
-                    >
-                      <span
-                        className="w-2 h-2 rounded-full flex-shrink-0"
-                        style={{ backgroundColor: color }}
-                      />
-                      <span className="font-medium">{name}</span>
-                      <span className="font-mono text-[11px] text-muted-foreground">
-                        ({TIME_SLOTS[b.start]} -{" "}
-                        {TIME_SLOTS[b.start + b.count] || "24:00"})
-                      </span>
-                    </div>
-                  );
-                })}
-              </div>
-            </div>
-          ) : (
-            <p className="text-xs text-muted-foreground py-1">
-              Dia de descanso - Sem tarefas agendadas para este dia.
-            </p>
-          )}
-        </div>
-      )}
+      {selectedDayData && renderDayDetailCard(selectedDayData)}
     </div>
   );
 }
@@ -1617,111 +1738,156 @@ export default function StaffScheduleSection({
   targetAssistantName,
   targetSchoolId,
 }: StaffScheduleSectionProps = {}) {
-  const monthsList = useMemo(() => getRealMonthsRange(1, 2), []);
+  const monthsList = useMemo(() => getRealMonthsRange(3, 6), []);
   const [viewMode, setViewMode] = useState<StaffViewMode>("day");
   const [dayOffset, setDayOffset] = useState(0);
-  const [weekStart, setWeekStart] = useState(0);
-  const [monthOffset, setMonthOffset] = useState(1);
+  const [weekStart, setWeekStart] = useState(() => getMondayOffsetFromDayOffset(0));
+  const [monthOffset, setMonthOffset] = useState(3);
   const info = getDateInfo(dayOffset);
 
   function prevNav() {
-    if (viewMode === "day") setDayOffset((d) => Math.max(d - 1, -30));
-    if (viewMode === "week") setWeekStart((w) => Math.max(w - 7, -28));
+    if (viewMode === "day") setDayOffset((d) => d - 1);
+    if (viewMode === "week") setWeekStart((w) => w - 7);
     if (viewMode === "month") setMonthOffset((m) => Math.max(m - 1, 0));
   }
+
   function nextNav() {
-    if (viewMode === "day") setDayOffset((d) => Math.min(d + 1, 60));
-    if (viewMode === "week") setWeekStart((w) => Math.min(w + 7, 56));
+    if (viewMode === "day") setDayOffset((d) => d + 1);
+    if (viewMode === "week") setWeekStart((w) => w + 7);
     if (viewMode === "month")
       setMonthOffset((m) => Math.min(m + 1, monthsList.length - 1));
   }
 
+  function handleGoToToday() {
+    setDayOffset(0);
+    setWeekStart(getMondayOffsetFromDayOffset(0));
+    setMonthOffset(3);
+  }
+
   function navToDay(offset: number) {
     setDayOffset(offset);
+    setWeekStart(getMondayOffsetFromDayOffset(offset));
     setViewMode("day");
   }
 
+  function handleDatePickerChange(iso: string) {
+    if (!iso) return;
+    const offset = getOffsetFromIsoDate(iso);
+    if (viewMode === "day") {
+      setDayOffset(offset);
+      setWeekStart(getMondayOffsetFromDayOffset(offset));
+    } else if (viewMode === "week") {
+      const monOffset = getMondayOffsetFromDayOffset(offset);
+      setWeekStart(monOffset);
+      setDayOffset(offset);
+    } else if (viewMode === "month") {
+      const idx = monthsList.findIndex((m) => iso.startsWith(m.startIso.slice(0, 7)));
+      if (idx !== -1) {
+        setMonthOffset(idx);
+      }
+      setDayOffset(offset);
+      setWeekStart(getMondayOffsetFromDayOffset(offset));
+    }
+  }
+
+  function handleScopeModeChange(mode: "day" | "week" | "month") {
+    setViewMode(mode);
+    if (mode === "week") {
+      setWeekStart(getMondayOffsetFromDayOffset(dayOffset));
+    } else if (mode === "month") {
+      const currentIso = getIsoDateFromOffset(dayOffset);
+      const idx = monthsList.findIndex((m) => currentIso.startsWith(m.startIso.slice(0, 7)));
+      if (idx !== -1) {
+        setMonthOffset(idx);
+      }
+    }
+  }
+
+  const currentIsoDate = useMemo(() => {
+    if (viewMode === "week") return getIsoDateFromOffset(weekStart);
+    if (viewMode === "month") return monthsList[monthOffset]?.startIso || getIsoDateFromOffset(0);
+    return getIsoDateFromOffset(dayOffset);
+  }, [viewMode, dayOffset, weekStart, monthOffset, monthsList]);
+
+  const triggerLabel = useMemo(() => {
+    if (viewMode === "day") {
+      return `${info.dayName}, ${info.dateStr}`;
+    }
+    if (viewMode === "week") {
+      const monInfo = getDateInfo(weekStart);
+      const sunInfo = getDateInfo(weekStart + 6);
+      return `Semana: ${monInfo.dateStr} – ${sunInfo.dateStr}`;
+    }
+    if (viewMode === "month") {
+      return `Mês: ${monthsList[monthOffset]?.label || "Mês"}`;
+    }
+    return info.dateStr;
+  }, [viewMode, info, weekStart, monthOffset, monthsList]);
+
   return (
     <div>
-      {/* Top Bar Fixa com Modos e Navegação */}
-      <div className="sticky top-0 bg-background/95 backdrop-blur-sm z-10 pt-1 pb-3 border-b border-border mb-4">
-        <div className="flex items-center justify-between mb-2">
+      {/* Cabeçalho com Navegação Unificada via DatePicker */}
+      <div className="pt-1 pb-3 border-b border-border mb-4">
+        <div className="flex items-center justify-between gap-3 flex-wrap">
+          {/* Título contextual da visão atual */}
           <div>
-            {viewMode === "day" && (
-              <>
-                <p className="text-xs font-mono text-muted-foreground uppercase tracking-widest">
-                  {info.dayName}
-                </p>
-                <h1 className="text-xl font-semibold text-foreground">
-                  {info.dateStr}
-                </h1>
-              </>
-            )}
-            {viewMode === "week" && (
-              <h1 className="text-xl font-semibold text-foreground">Semana</h1>
-            )}
-            {viewMode === "month" && (
-              <h1 className="text-xl font-semibold text-foreground">
-                Calendário Mensal
-              </h1>
-            )}
+            <h1 className="text-xl font-semibold text-foreground tracking-tight">
+              {viewMode === "day" && "O Meu Horário — Vista Diária"}
+              {viewMode === "week" && "O Meu Horário — Vista Semanal"}
+              {viewMode === "month" && "O Meu Horário — Calendário Mensal"}
+            </h1>
+            <p className="text-xs text-muted-foreground mt-0.5">
+              {viewMode === "day" && `${info.dayName}, ${info.dateStr}`}
+              {viewMode === "week" && `${getDateInfo(weekStart).dateStr} a ${getDateInfo(weekStart + 6).dateStr}`}
+              {viewMode === "month" && (monthsList[monthOffset]?.label || "Mês")}
+            </p>
           </div>
 
-          {/* Toggle Dia / Semana / Mês */}
-          <div className="flex items-center bg-muted rounded-lg p-0.5 border border-border/50">
-            {(["day", "week", "month"] as StaffViewMode[]).map((m) => (
+          {/* Controlos: DatePicker com escolha Dia/Semana/Mês e [ < ] [ Hoje ] [ > ] */}
+          <div className="flex items-center gap-2 flex-wrap">
+            {/* DatePicker Unificado: escolhe a data e permite alternar entre Dia / Semana / Mês diretamente */}
+            <DatePicker
+              value={currentIsoDate}
+              onChange={handleDatePickerChange}
+              scopeMode={viewMode}
+              onScopeModeChange={handleScopeModeChange}
+              allowedScopeModes={["day", "week", "month"]}
+              selectedWeekStart={getIsoDateFromOffset(weekStart)}
+              selectedWeekEnd={getIsoDateFromOffset(weekStart + 6)}
+              customTriggerLabel={triggerLabel}
+              align="end"
+              allowClear={false}
+            />
+
+            {/* Navegação Rápida [ < ] [ Hoje ] [ > ] */}
+            <div className="flex items-center border border-border rounded-lg overflow-hidden bg-card">
               <button
-                key={m}
                 type="button"
-                onClick={() => setViewMode(m)}
-                className={`px-3 py-1.5 rounded-md text-xs font-medium transition-colors ${
-                  viewMode === m
-                    ? "bg-card shadow-xs text-foreground font-semibold"
-                    : "text-muted-foreground hover:text-foreground"
-                }`}
+                onClick={prevNav}
+                className="px-2.5 py-1.5 hover:bg-muted transition-colors border-r border-border text-muted-foreground hover:text-foreground cursor-pointer"
+                title="Anterior"
               >
-                {m === "day" ? "Dia" : m === "week" ? "Semana" : "Mês"}
+                <ChevronLeft size={14} />
               </button>
-            ))}
+              <button
+                type="button"
+                onClick={handleGoToToday}
+                className="px-3 py-1.5 text-xs text-muted-foreground hover:text-foreground transition-colors font-mono cursor-pointer"
+                title="Ir para Hoje"
+              >
+                Hoje
+              </button>
+              <button
+                type="button"
+                onClick={nextNav}
+                className="px-2.5 py-1.5 hover:bg-muted transition-colors border-l border-border text-muted-foreground hover:text-foreground cursor-pointer"
+                title="Seguinte"
+              >
+                <ChevronRight size={14} />
+              </button>
+            </div>
           </div>
         </div>
-
-        {/* Navegação Dia/Semana */}
-        {viewMode !== "month" && (
-          <div className="flex items-center gap-2">
-            <button
-              type="button"
-              onClick={prevNav}
-              className="p-1.5 rounded-lg border border-border hover:bg-muted transition-colors"
-            >
-              <ChevronLeft size={16} />
-            </button>
-            <div className="flex-1 text-center">
-              {viewMode === "day" && (
-                <button
-                  type="button"
-                  onClick={() => navToDay(0)}
-                  className="text-xs text-accent font-semibold hover:underline"
-                >
-                  Ir para Hoje
-                </button>
-              )}
-              {viewMode === "week" && (
-                <span className="text-xs font-mono text-muted-foreground">
-                  {getDateInfo(weekStart).dateStr} –{" "}
-                  {getDateInfo(weekStart + 6).dateStr}
-                </span>
-              )}
-            </div>
-            <button
-              type="button"
-              onClick={nextNav}
-              className="p-1.5 rounded-lg border border-border hover:bg-muted transition-colors"
-            >
-              <ChevronRight size={16} />
-            </button>
-          </div>
-        )}
       </div>
 
       {viewMode === "day" && <StaffDayView dayOffset={dayOffset} />}

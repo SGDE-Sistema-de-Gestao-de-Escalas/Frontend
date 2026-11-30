@@ -1,4 +1,4 @@
-import React, { useState } from "react";
+import React, { useState, useEffect } from "react";
 import {
   AlertTriangle,
   CheckCircle,
@@ -28,13 +28,27 @@ import {
   useCreateScheduleRule,
   useUpdateScheduleRule,
   useDeleteScheduleRule,
+  getDeleteConfirmation,
 } from "../../hooks/api/useScheduleRules";
 import { useActivityTypesList } from "../../hooks/api/useActivityTypes";
 import { useAssistantsList } from "../../hooks/api/useAssistants";
-import type { BackendScheduleRuleResource } from "../../api/services/scheduleRules.service";
+import type {
+  BackendScheduleRuleResource,
+  ScheduleRuleDeleteImpact,
+} from "../../api/services/scheduleRules.service";
 import { isFallbackActivityType } from "./ActivityTypesTab";
 
 const DAYS = ["Seg", "Ter", "Qua", "Qui", "Sex", "Sáb", "Dom"];
+
+function formatAffectedDay(isoDate: string): string {
+  const [year, month, day] = isoDate.split("-").map(Number);
+  return new Date(year, month - 1, day).toLocaleDateString("pt-PT", {
+    weekday: "long",
+    day: "2-digit",
+    month: "2-digit",
+    year: "numeric",
+  });
+}
 
 export default function ScheduleRulesTab() {
   const { data: rules = [], isLoading: isLoadingRules } = useScheduleRulesList();
@@ -50,6 +64,8 @@ export default function ScheduleRulesTab() {
   const [showAdd, setShowAdd] = useState(false);
   const [editingRuleId, setEditingRuleId] = useState<string | null>(null);
   const [deleteRuleTarget, setDeleteRuleTarget] = useState<BackendScheduleRuleResource | null>(null);
+  const [deleteImpact, setDeleteImpact] = useState<ScheduleRuleDeleteImpact | null>(null);
+  const [showAffectedDays, setShowAffectedDays] = useState(false);
 
   // Form state
   const todayStr = new Date().toISOString().split("T")[0];
@@ -65,8 +81,8 @@ export default function ScheduleRulesTab() {
   ]);
   const [formPeriodStart, setFormPeriodStart] = useState("07:30");
   const [formPeriodEnd, setFormPeriodEnd] = useState("13:00");
-  const [formMinStaff, setFormMinStaff] = useState("2");
-  const [formRuleType, setFormRuleType] = useState<"mandatory" | "optional">("mandatory");
+  const [formMinStaff, setFormMinStaff] = useState("1");
+  const [formRuleType, setFormRuleType] = useState<"mandatory" | "optional">("optional");
   const [formValidityStart, setFormValidityStart] = useState(todayStr);
   const [formValidityEnd, setFormValidityEnd] = useState("");
   const [formAssistantIds, setFormAssistantIds] = useState<EntityId[]>([]);
@@ -87,21 +103,31 @@ export default function ScheduleRulesTab() {
     });
   }
 
+  // Se abrir nova regra e a lista de assistentes ainda não estiver ordenada ou carregada
+  useEffect(() => {
+    if (showAdd && !editingRuleId && orderedAssistantIds.length === 0 && assistants.length > 0) {
+      const sorted = [...assistants].sort((a, b) =>
+        (a.name || "").localeCompare(b.name || "", "pt", { sensitivity: "base" })
+      );
+      setOrderedAssistantIds(sorted.map((a) => a.id));
+    }
+  }, [showAdd, editingRuleId, orderedAssistantIds.length, assistants]);
+
   function openAdd() {
     setEditingRuleId(null);
     setFormActivityId(ruleEligibleActivityTypes[0]?.id || "");
     setFormDays([true, true, true, true, true, false, false]);
     setFormPeriodStart("07:30");
     setFormPeriodEnd("13:00");
-    setFormMinStaff("2");
-    setFormRuleType("mandatory");
+    setFormMinStaff("1");
+    setFormRuleType("optional");
     setFormValidityStart(todayStr);
     setFormValidityEnd("");
-    const initialAssistants = assistants.map((a) => a.id);
-    setOrderedAssistantIds(initialAssistants);
-    // Selecionamos os primeiros N correspondentes à dotação mínima
-    const initialSelected = initialAssistants.slice(0, 2);
-    setFormAssistantIds(initialSelected);
+    const sortedAssistants = [...assistants].sort((a, b) =>
+      (a.name || "").localeCompare(b.name || "", "pt", { sensitivity: "base" })
+    );
+    setOrderedAssistantIds(sortedAssistants.map((a) => a.id));
+    setFormAssistantIds([]);
     setFormError(null);
     setShowMissingSubstitutesWarning(false);
     setShowAdd(true);
@@ -131,7 +157,10 @@ export default function ScheduleRulesTab() {
         ? sortedAssistants.map((a) => String(a.id))
         : (rule.assistant_ids || []).map(String);
     setFormAssistantIds(selected);
-    const allIds = assistants.map((a) => String(a.id));
+    const sortedAll = [...assistants].sort((a, b) =>
+      (a.name || "").localeCompare(b.name || "", "pt", { sensitivity: "base" })
+    );
+    const allIds = sortedAll.map((a) => String(a.id));
     const unselected = allIds.filter((id) => !selected.includes(id));
     setOrderedAssistantIds([...selected, ...unselected]);
     setFormError(null);
@@ -280,8 +309,8 @@ export default function ScheduleRulesTab() {
             Regras de Horário
           </h3>
           <p className="text-xs text-muted-foreground mt-0.5">
-            Define que atividade é obrigatória, em que período e com quantas
-            pessoas
+            Define que atividade é realizada, em que período e com quantos
+            assistentes
           </p>
         </div>
         <button
@@ -303,7 +332,7 @@ export default function ScheduleRulesTab() {
                   "Atividade",
                   "Dias",
                   "Período",
-                  "Mín. pessoas",
+                  "Mín. assistentes",
                   "Funcionários (Prioridade)",
                   "Obrigatoriedade",
                   "Vigência Início",
@@ -460,11 +489,11 @@ export default function ScheduleRulesTab() {
                       <td className="px-4 py-3">
                         {rule.type === "mandatory" ? (
                           <span className="inline-flex items-center justify-center rounded-md px-2 py-0.5 text-[10px] font-semibold bg-emerald-500/15 text-emerald-700 dark:text-emerald-400 border border-emerald-500/25">
-                            Obrigatório
+                            Obrigatória
                           </span>
                         ) : (
                           <Badge variant="secondary" className="text-[10px]">
-                            Facultativo
+                            Facultativa
                           </Badge>
                         )}
                       </td>
@@ -600,7 +629,7 @@ export default function ScheduleRulesTab() {
               <div className="grid grid-cols-2 gap-3">
                 <div>
                   <label className="text-xs text-muted-foreground block mb-1.5 font-medium">
-                    Mínimo de Pessoas *
+                    Mínimo de Assistentes *
                   </label>
                   <input
                     type="number"
@@ -625,8 +654,8 @@ export default function ScheduleRulesTab() {
                       setFormError(null);
                     }}
                     options={[
-                      { value: "mandatory", label: "Obrigatório" },
-                      { value: "optional", label: "Facultativo" },
+                      { value: "optional", label: "Facultativa" },
+                      { value: "mandatory", label: "Obrigatória" },
                     ]}
                   />
                 </div>
@@ -916,15 +945,16 @@ export default function ScheduleRulesTab() {
 
       {/* Confirmation Modal for deleting rule */}
       <ConfirmationModal
-        open={deleteRuleTarget !== null}
+        open={deleteRuleTarget !== null && deleteImpact === null}
         onClose={() => setDeleteRuleTarget(null)}
         onConfirm={async () => {
           if (deleteRuleTarget) {
             try {
-              await deleteRuleMutation.mutateAsync(deleteRuleTarget.id);
+              await deleteRuleMutation.mutateAsync({ id: deleteRuleTarget.id });
               setDeleteRuleTarget(null);
-            } catch {
-              // Notificado no hook
+            } catch (error) {
+              const impact = getDeleteConfirmation(error);
+              if (impact) setDeleteImpact(impact);
             }
           }
         }}
@@ -950,6 +980,70 @@ export default function ScheduleRulesTab() {
         variant="danger"
       />
 
+      <ConfirmationModal
+        open={deleteRuleTarget !== null && deleteImpact !== null}
+        onClose={() => {
+          setDeleteImpact(null);
+          setShowAffectedDays(false);
+          setDeleteRuleTarget(null);
+        }}
+        onConfirm={async () => {
+          if (deleteRuleTarget) {
+            try {
+              await deleteRuleMutation.mutateAsync({ id: deleteRuleTarget.id, confirm: true });
+              setDeleteImpact(null);
+              setShowAffectedDays(false);
+              setDeleteRuleTarget(null);
+            } catch {
+              setDeleteImpact(null);
+            }
+          }
+        }}
+        title="Esta regra está em uso"
+        description={
+          deleteImpact ? (
+            <>
+              A regra está a ser usada em{" "}
+              <strong className="text-foreground">
+                {deleteImpact.affected_dates.length} dia(s)
+              </strong>{" "}
+              de hoje em diante. Ao eliminá-la, todos os horários da escola nas semanas desses dias (
+              <strong className="text-foreground">{deleteImpact.affected_schedules}</strong>, dos quais{" "}
+              <strong className="text-foreground">{deleteImpact.drafted_schedules}</strong> publicados)
+              passam a rascunho e é necessário recalcular o horário.
+              {deleteImpact.affected_days.length > 0 && (
+                <div className="mt-4 border border-border rounded-xl overflow-hidden bg-muted/20 text-left">
+                  <button
+                    type="button"
+                    onClick={() => setShowAffectedDays(!showAffectedDays)}
+                    className="w-full flex items-center justify-between p-3 text-left text-xs font-medium text-muted-foreground hover:text-foreground transition-colors"
+                  >
+                    <span>Dias afetados ({deleteImpact.affected_days.length})</span>
+                    {showAffectedDays ? <ChevronUp size={14} /> : <ChevronDown size={14} />}
+                  </button>
+
+                  {showAffectedDays && (
+                    <div className="max-h-48 overflow-y-auto divide-y divide-border p-2 space-y-1.5 text-xs text-muted-foreground">
+                      {deleteImpact.affected_days.map((day) => (
+                        <div key={day.date} className="pt-1 flex items-center justify-between gap-2">
+                          <span className="text-foreground capitalize">{formatAffectedDay(day.date)}</span>
+                          <span className="text-[11px] text-amber-600 dark:text-amber-400">
+                            {day.assistants} assistente(s) com esta regra
+                          </span>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              )}
+            </>
+          ) : ""
+        }
+        confirmLabel={deleteRuleMutation.isPending ? "A eliminar..." : "Eliminar e Passar a Rascunho"}
+        cancelLabel="Cancelar"
+        variant="warning"
+      />
+
       {/* Confirmation Modal for mandatory rule without substitutes */}
       <ConfirmationModal
         open={showMissingSubstitutesWarning}
@@ -963,7 +1057,7 @@ export default function ScheduleRulesTab() {
             <br />
             No caso de um assistente não estar disponível (por motivo de falta, sobreposição ou exceção), a regra{" "}
             <strong className="text-foreground">não vai cumprir os requisitos de dotação mínima</strong> ({formMinStaff}{" "}
-            {parseInt(formMinStaff, 10) === 1 ? "pessoa" : "pessoas"}).
+            {parseInt(formMinStaff, 10) === 1 ? "assistente" : "assistentes"}).
             <br />
             <br />
             Deseja voltar atrás para adicionar mais assistentes por ordem de prioridade ou prefere prosseguir mesmo assim?

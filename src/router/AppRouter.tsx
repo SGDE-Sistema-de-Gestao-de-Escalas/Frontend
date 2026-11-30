@@ -5,6 +5,7 @@ import { useSchool } from "../context/SchoolContext";
 import MainLayout from "../components/layout/MainLayout";
 import Login from "../pages/Login";
 import OAuthCallback from "../pages/OAuthCallback";
+import ResetPassword from "../pages/ResetPassword";
 import Dashboard from "../pages/Dashboard";
 import Assistants from "../pages/Assistants";
 import Absences from "../pages/Absences";
@@ -17,6 +18,7 @@ import Account from "../pages/Account";
 import StaffSchedule from "../pages/StaffSchedule";
 import StaffAbsences from "../pages/StaffAbsences";
 import LegacyApp from "../pages/LegacyApp";
+import NotFound from "../pages/NotFound";
 
 import TitleUpdater from "./TitleUpdater";
 import { Loader2 } from "lucide-react";
@@ -77,6 +79,8 @@ export default function AppRouter() {
       {/* Auth */}
       <Route path="/login" element={<Login />} />
       <Route path="/auth/callback" element={<OAuthCallback />} />
+      <Route path="/reset-password" element={<ResetPassword />} />
+      <Route path="/setup-password" element={<ResetPassword />} />
 
       {/* Main app layout routes */}
       <Route element={<ProtectedLayout />}>
@@ -98,8 +102,8 @@ export default function AppRouter() {
         <Route path="/config" element={<AdminRoute><Config /></AdminRoute>} />
         <Route path="/notifications" element={<AdminRoute><Notifications /></AdminRoute>} />
 
-        <Route path="/profile" element={<Profile />} />
-        <Route path="/profile/:id" element={<Profile />} />
+        <Route path="/profile" element={<AdminRoute><Profile /></AdminRoute>} />
+        <Route path="/profile/:id" element={<AdminRoute><Profile /></AdminRoute>} />
         <Route path="/platform-settings" element={<AdminRoute><PlatformSettings /></AdminRoute>} />
         <Route path="/account" element={<Account />} />
 
@@ -120,7 +124,14 @@ export default function AppRouter() {
       <Route path="/legacy/staff" element={<LegacyApp role="staff" />} />
 
       {/* Fallback */}
-      <Route path="*" element={<Navigate to="/" replace />} />
+      <Route
+        path="/404"
+        element={role ? <NotFound /> : <Navigate to="/login" replace />}
+      />
+      <Route
+        path="*"
+        element={<Navigate to={role ? "/404" : "/login"} replace />}
+      />
     </Routes>
     </>
   );
