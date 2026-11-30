@@ -260,9 +260,7 @@ export const assistantsService = {
       "/assistants/import",
       formData,
       {
-        headers: {
-          "Content-Type": "multipart/form-data",
-        },
+        timeout: 120000,
       }
     );
 
