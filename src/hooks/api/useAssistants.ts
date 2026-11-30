@@ -295,11 +295,16 @@ export function useImportAssistantsCsv() {
       }
     },
     onError: (error: any) => {
+      // Se ocorreu timeout ou erro de rede/servidor após commit parcial no backend, atualiza a lista
+      if (!error?.response || error?.response?.status >= 500) {
+        queryClient.invalidateQueries({ queryKey: ASSISTANTS_QUERY_KEY });
+      }
+      if (error?.__alreadyNotified) return;
       const message =
         error?.response?.data?.message ||
         error?.response?.data?.errors?.file?.[0] ||
         "Não foi possível processar o ficheiro CSV.";
-      notify.error(message, "Erro na Importação");
+      notify.error(message, undefined, "Erro na Importação");
     },
   });
 }

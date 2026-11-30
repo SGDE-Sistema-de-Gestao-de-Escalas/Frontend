@@ -1052,15 +1052,15 @@ export default function ScheduleRulesTab() {
         title="Regra Obrigatória sem Assistentes Suplentes"
         description={
           <>
-            Não foram selecionados assistentes suplentes para esta regra.
+            Não foram definidos assistentes suplentes na lista de prioridade desta regra.
             <br />
             <br />
-            No caso de um assistente não estar disponível (por motivo de falta, sobreposição ou exceção), a regra{" "}
-            <strong className="text-foreground">não vai cumprir os requisitos de dotação mínima</strong> ({formMinStaff}{" "}
-            {parseInt(formMinStaff, 10) === 1 ? "assistente" : "assistentes"}).
+            Caso algum titular não esteja disponível (por falta, sobreposição ou exceção), o motor tentará garantir a dotação mínima ({formMinStaff}{" "}
+            {parseInt(formMinStaff, 10) === 1 ? "assistente" : "assistentes"}) alocando automaticamente{" "}
+            <strong className="text-foreground">outro assistente disponível da escola</strong> fora desta lista, com menor carga atribuída.
             <br />
             <br />
-            Deseja voltar atrás para adicionar mais assistentes por ordem de prioridade ou prefere prosseguir mesmo assim?
+            Deseja voltar atrás para definir suplentes por ordem de prioridade ou prefere prosseguir mesmo assim?
           </>
         }
         confirmLabel="Prosseguir"
