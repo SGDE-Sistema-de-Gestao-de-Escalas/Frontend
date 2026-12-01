@@ -44,6 +44,8 @@ export interface BackendScheduleResource {
   school_name?: string | null;
   assistant_id: string;
   assistant_name: string | null;
+  is_anonymized?: boolean;
+  is_inactive?: boolean;
   shift_start?: string | null;
   shift_end?: string | null;
   is_temporary_transfer?: boolean;

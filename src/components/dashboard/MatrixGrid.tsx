@@ -481,30 +481,41 @@ const [publishModalState, setPublishModalState] = useState<{
       }
     });
 
-    // 2. Procurar em escalas geradas para esta escola de assistentes externos
+    // 2. Procurar em escalas geradas para esta escola de assistentes externos ou históricos (inativos/anonimizados)
     schedulesList.forEach((sc) => {
       if (
         String(sc.school_id) === String(selectedSchoolId) &&
         !existingIds.has(String(sc.assistant_id))
       ) {
         existingIds.add(String(sc.assistant_id));
-        const fullName =
-          sc.assistant_name || `Assistente #${sc.assistant_id.slice(0, 6)}`;
+        const isAnonymized =
+          Boolean(sc.is_anonymized) ||
+          sc.assistant_name === "Assistente Anonimizado";
+        const isTransfer = Boolean(sc.is_temporary_transfer);
+        const isInactive = Boolean(sc.is_inactive) || isAnonymized || !isTransfer;
+        const fullName = isAnonymized
+          ? "Assistente Anonimizado"
+          : sc.assistant_name || `Assistente #${sc.assistant_id.slice(0, 6)}`;
         list.push({
           id: sc.assistant_id,
           name: fullName,
-          initials: fullName
-            .split(" ")
-            .map((p) => p[0])
-            .join("")
-            .slice(0, 2)
-            .toUpperCase(),
+          initials: isAnonymized
+            ? "AN"
+            : fullName
+                .split(" ")
+                .map((p) => p[0])
+                .join("")
+                .slice(0, 2)
+                .toUpperCase(),
           school_id: selectedSchoolId,
-          is_temporary_transfer: true,
-          origin_school_id: sc.origin_school_id,
-          origin_school_name: sc.origin_school_name || "Outra Escola",
-          active: true,
-          is_active: true,
+          is_temporary_transfer: isTransfer,
+          is_anonymized: isAnonymized,
+          origin_school_id: isTransfer ? sc.origin_school_id : undefined,
+          origin_school_name: isTransfer
+            ? sc.origin_school_name || "Outra Escola"
+            : undefined,
+          active: !isInactive,
+          is_active: !isInactive,
         });
       }
     });
@@ -1324,6 +1335,21 @@ function paintSlot(aid: EntityId, slot: number) {
         }
       }
 
+      // 1b. Assistentes anonimizados ou inativos só constam em dias onde têm histórico de entradas geradas
+      if (a.is_anonymized || a.active === false || a.is_active === false) {
+        const hasEntriesToday = (schedulesList || []).some(
+          (sc) =>
+            String(sc.assistant_id) === String(a.id) &&
+            String(sc.school_id) === String(selectedSchoolId) &&
+            (sc.entries || []).some(
+              (e) => e.date?.slice(0, 10) === dayInfo.isoDate
+            )
+        );
+        if (!hasEntriesToday) {
+          return;
+        }
+      }
+
       // 2. Se for um assistente desta escola mas tiver transferência de saída hoje para outra escola:
       const outgoingTransfer = findOutgoingTransfer(a.id, dayInfo.isoDate);
 
@@ -1466,7 +1492,13 @@ function paintSlot(aid: EntityId, slot: number) {
       });
     };
 
-    const regular = sortByEntry(workingAssistants.filter((a) => !a.is_temporary_transfer));
+    const regular = sortByEntry(workingAssistants.filter((a) => !a.is_temporary_transfer)).sort(
+      (a, b) => {
+        const aHistorical = a.is_anonymized || a.active === false || a.is_active === false ? 1 : 0;
+        const bHistorical = b.is_anonymized || b.active === false || b.is_active === false ? 1 : 0;
+        return aHistorical - bHistorical;
+      }
+    );
     const transferred = sortByEntry(workingAssistants.filter((a) => a.is_temporary_transfer));
     return { regularAssistants: regular, transferredAssistants: transferred };
   }, [workingAssistants, fixedShiftBoundsByAssistant, effectiveMatrix, viewStartSlot, viewEndSlot]);
@@ -1503,6 +1535,17 @@ function paintSlot(aid: EntityId, slot: number) {
             (sc.entries || []).some((e) => e.date?.slice(0, 10) === info.isoDate)
         );
         if (!hasTransfer && !hasEntries) return false;
+      }
+
+      // 1b. Assistentes anonimizados ou inativos só contam em dias com entradas geradas
+      if (a.is_anonymized || a.active === false || a.is_active === false) {
+        const hasEntries = (schedulesList || []).some(
+          (sc) =>
+            String(sc.assistant_id) === String(a.id) &&
+            String(sc.school_id) === String(selectedSchoolId) &&
+            (sc.entries || []).some((e) => e.date?.slice(0, 10) === info.isoDate)
+        );
+        if (!hasEntries) return false;
       }
 
       // 2. Assistente desta escola com transferência de saída hoje para outra escola
@@ -2319,14 +2362,23 @@ function paintSlot(aid: EntityId, slot: number) {
                     };
                   })();
 
+                  const isHistoricalAnonymized = Boolean(assistant.is_anonymized);
+                  const isHistoricalInactive =
+                    !isHistoricalAnonymized &&
+                    (assistant.active === false || assistant.is_active === false);
+
                   return (
                     <div
                       key={assistant.id}
-                      className="flex border-b border-border/50 hover:bg-muted/15 transition-colors group"
+                      className={`flex border-b border-border/50 hover:bg-muted/15 transition-colors group ${
+                        isHistoricalAnonymized || isHistoricalInactive
+                          ? "bg-muted/10 opacity-85"
+                          : ""
+                      }`}
                     >
                       <button
                         type="button"
-                        className="w-44 flex-shrink-0 px-3 py-2 border-r border-border flex items-center gap-2.5 hover:bg-primary/5 transition-colors group/name text-left"
+                        className="w-44 flex-shrink-0 px-3 py-2 border-r border-border flex items-center gap-2.5 hover:bg-primary/5 transition-colors group/name text-left cursor-pointer"
                         onClick={() =>
                           !canEditCurrentDay &&
                           onSelectAssistant?.(assistant.id, dayOffset)
@@ -2334,7 +2386,9 @@ function paintSlot(aid: EntityId, slot: number) {
                       >
                         <div
                           className={`w-7 h-7 rounded-full flex items-center justify-center flex-shrink-0 transition-colors ${
-                            assistant.is_temporary_transfer
+                            isHistoricalAnonymized || isHistoricalInactive
+                              ? "bg-muted text-muted-foreground border border-border/70"
+                              : assistant.is_temporary_transfer
                               ? "bg-blue-500/15 group-hover/name:bg-blue-500/25 text-blue-700 dark:text-blue-300"
                               : "bg-primary/10 group-hover/name:bg-primary/20 text-primary"
                           }`}
@@ -2345,14 +2399,35 @@ function paintSlot(aid: EntityId, slot: number) {
                         </div>
                         <div className="min-w-0 flex-1">
                           <div className="flex items-center gap-1 min-w-0">
-                            <p className="text-xs font-medium text-foreground group-hover/name:text-primary truncate transition-colors">
-                              {assistant.name.split(" ")[0]}{" "}
-                              {assistant.name.split(" ").slice(-1)[0]?.[0]
-                                ? `${
-                                    assistant.name.split(" ").slice(-1)[0][0]
-                                  }.`
-                                : ""}
+                            <p
+                              className={`text-xs font-medium truncate transition-colors ${
+                                isHistoricalAnonymized || isHistoricalInactive
+                                  ? "text-muted-foreground italic group-hover/name:text-foreground"
+                                  : "text-foreground group-hover/name:text-primary"
+                              }`}
+                            >
+                              {isHistoricalAnonymized
+                                ? "Anonimizado"
+                                : `${assistant.name.split(" ")[0]}${
+                                    assistant.name.split(" ").slice(-1)[0]?.[0]
+                                      ? ` ${assistant.name.split(" ").slice(-1)[0][0]}.`
+                                      : ""
+                                  }`}
                             </p>
+                            {isHistoricalAnonymized && (
+                              <ActionTooltip content="Dados pessoais anonimizados ao abrigo do RGPD — histórico de escalas preservado">
+                                <span className="inline-flex items-center px-1.5 py-0.5 rounded text-[9px] font-medium bg-muted text-muted-foreground border border-border shrink-0">
+                                  RGPD
+                                </span>
+                              </ActionTooltip>
+                            )}
+                            {isHistoricalInactive && (
+                              <ActionTooltip content="Assistente inativo — histórico de escalas preservado">
+                                <span className="inline-flex items-center px-1.5 py-0.5 rounded text-[9px] font-medium bg-amber-500/10 text-amber-700 dark:text-amber-300 border border-amber-500/20 shrink-0">
+                                  Inativo
+                                </span>
+                              </ActionTooltip>
+                            )}
                             {assistant.is_temporary_transfer && (
                               <ActionTooltip
                                 content={`Transferência temporária de ${
