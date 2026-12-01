@@ -94,8 +94,46 @@ export default function AssistantDayModal({
     [assistantId, assistantExceptions]
   );
 
-  const assistant = assistants.find((a) => String(a.id) === String(assistantId));
+  const matchedAssistant = assistants.find((a) => String(a.id) === String(assistantId));
+  const matchedSchedule = !matchedAssistant
+    ? schedules.find((sc) => String(sc.assistant_id) === String(assistantId))
+    : undefined;
+
+  const assistant = matchedAssistant
+    ? matchedAssistant
+    : matchedSchedule
+    ? {
+        id: matchedSchedule.assistant_id,
+        name:
+          matchedSchedule.is_anonymized ||
+          matchedSchedule.assistant_name === "Assistente Anonimizado"
+            ? "Assistente Anonimizado"
+            : matchedSchedule.assistant_name ||
+              `Assistente #${String(matchedSchedule.assistant_id).slice(0, 6)}`,
+        initials:
+          matchedSchedule.is_anonymized ||
+          matchedSchedule.assistant_name === "Assistente Anonimizado"
+            ? "AN"
+            : (matchedSchedule.assistant_name || "AS")
+                .split(" ")
+                .map((p) => p[0])
+                .join("")
+                .slice(0, 2)
+                .toUpperCase(),
+        school_id: matchedSchedule.school_id,
+        is_anonymized:
+          Boolean(matchedSchedule.is_anonymized) ||
+          matchedSchedule.assistant_name === "Assistente Anonimizado",
+        is_temporary_transfer: Boolean(matchedSchedule.is_temporary_transfer),
+        origin_school_name: matchedSchedule.origin_school_name || undefined,
+        active: !(matchedSchedule.is_anonymized || matchedSchedule.is_inactive),
+        is_active: !(matchedSchedule.is_anonymized || matchedSchedule.is_inactive),
+      }
+    : null;
+
   if (!assistant) return null;
+
+  const isAnonymized = Boolean(assistant.is_anonymized);
 
   const hasScheduleGenerated = hasGeneratedScheduleForDate(
     dayInfo.isoDate,
@@ -156,15 +194,31 @@ export default function AssistantDayModal({
       >
         {/* Header */}
         <div className="px-5 py-4 border-b border-border flex items-start gap-3 bg-muted/10">
-          <div className="w-10 h-10 rounded-full bg-primary/10 flex items-center justify-center flex-shrink-0">
-            <span className="text-sm font-bold text-primary font-mono">
+          <div
+            className={`w-10 h-10 rounded-full flex items-center justify-center flex-shrink-0 ${
+              isAnonymized
+                ? "bg-muted text-muted-foreground border border-border"
+                : "bg-primary/10 text-primary"
+            }`}
+          >
+            <span className="text-sm font-bold font-mono">
               {assistant.initials}
             </span>
           </div>
           <div className="flex-1 min-w-0 pr-6">
-            <SheetTitle className="font-semibold text-foreground text-sm truncate">
-              {assistant.name}
-            </SheetTitle>
+            <div className="flex items-center gap-1.5 min-w-0">
+              <SheetTitle className="font-semibold text-foreground text-sm truncate">
+                {assistant.name}
+              </SheetTitle>
+              {isAnonymized && (
+                <Badge
+                  variant="outline"
+                  className="text-[10px] px-1.5 py-0 h-4 bg-muted text-muted-foreground border-border shrink-0"
+                >
+                  RGPD
+                </Badge>
+              )}
+            </div>
             <SheetDescription className="text-xs text-muted-foreground font-mono mt-0.5">
               {dayInfo.dateStr} ({dayInfo.dayName}) · Horário do dia
             </SheetDescription>
@@ -314,18 +368,20 @@ export default function AssistantDayModal({
 
         {/* Footer */}
         <div className="px-6 py-4 border-t border-border space-y-2 bg-card">
-          <Button
-            type="button"
-            variant="outline"
-            size="default"
-            onClick={() => {
-              onClose();
-              onMarkAbsence(assistant.name, dayInfo.isoDate);
-            }}
-            className="w-full text-destructive border-destructive/20 hover:bg-destructive/10 hover:text-destructive cursor-pointer"
-          >
-            Marcar Falta
-          </Button>
+          {!isAnonymized && (
+            <Button
+              type="button"
+              variant="outline"
+              size="default"
+              onClick={() => {
+                onClose();
+                onMarkAbsence(assistant.name, dayInfo.isoDate);
+              }}
+              className="w-full text-destructive border-destructive/20 hover:bg-destructive/10 hover:text-destructive cursor-pointer"
+            >
+              Marcar Falta
+            </Button>
+          )}
           <Button
             type="button"
             variant="default"
