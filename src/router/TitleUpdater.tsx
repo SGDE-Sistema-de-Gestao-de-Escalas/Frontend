@@ -17,8 +17,6 @@ export const ROUTE_TITLES: Record<string, string> = {
   "/staff/absences": "As Minhas Faltas",
   "/staff/absence": "As Minhas Faltas",
   "/staff/account": "A Minha Conta",
-  "/legacy": "Versão Anterior",
-  "/legacy/staff": "Versão Anterior (Staff)",
   "/404": "Página Não Encontrada",
 };
 

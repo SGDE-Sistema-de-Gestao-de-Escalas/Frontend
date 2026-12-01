@@ -17,7 +17,6 @@ import PlatformSettings from "../pages/PlatformSettings";
 import Account from "../pages/Account";
 import StaffSchedule from "../pages/StaffSchedule";
 import StaffAbsences from "../pages/StaffAbsences";
-import LegacyApp from "../pages/LegacyApp";
 import NotFound from "../pages/NotFound";
 
 import TitleUpdater from "./TitleUpdater";
@@ -118,10 +117,6 @@ export default function AppRouter() {
         />
         <Route path="/staff/account" element={<StaffRoute><Account /></StaffRoute>} />
       </Route>
-
-      {/* Legacy route preserved for 1:1 diff and comparison */}
-      <Route path="/legacy" element={<LegacyApp role="admin" />} />
-      <Route path="/legacy/staff" element={<LegacyApp role="staff" />} />
 
       {/* Fallback */}
       <Route
